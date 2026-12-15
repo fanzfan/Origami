@@ -167,6 +167,7 @@
  "passwords.prompt.placeholder": "输入密码",
  "passwords.prompt.save": "保存到密码管理器，下次自动尝试",
  "passwords.prompt.confirm": "确定",
+ "gpui.passwords.prompt.wrong": "密码不正确，请重新输入。",
  "passwords.io.import": "导入…",
  "passwords.io.export": "导出…",
  "passwords.io.separator": "分隔符",
