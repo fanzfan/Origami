@@ -7,12 +7,6 @@ on:
     paths:
       - "crates/**"
       - ".github/workflows/gpui-windows.yml"
-  push:
-    branches:
-      - gpui-windows
-    paths:
-      - "crates/**"
-      - ".github/workflows/gpui-windows.yml"
   workflow_dispatch:
 
 permissions:

@@ -103,6 +103,7 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = parse_args(&args);
+    main_window::init_local_offset();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {

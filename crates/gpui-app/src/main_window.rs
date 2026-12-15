@@ -661,8 +661,18 @@ fn temp_dir_for_preview() -> PathBuf {
         .join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
-/// Unix 时间戳 → "YYYY-MM-DD HH:MM"（UTC；初版不做本地时区换算）。
+/// 本机时区相对 UTC 的偏移（秒）。须在启动其他线程之前调用一次（Linux 上
+/// `time` 只在单线程时才肯读本地时区），读不到就按 UTC 显示。
+pub fn init_local_offset() {
+    let secs = time::UtcOffset::current_local_offset().map(|o| o.whole_seconds() as i64).unwrap_or(0);
+    let _ = LOCAL_OFFSET.set(secs);
+}
+
+static LOCAL_OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+/// Unix 时间戳 → 本地时间 "YYYY-MM-DD HH:MM"。
 fn format_time(ts: i64) -> String {
+    let ts = ts + LOCAL_OFFSET.get().copied().unwrap_or(0);
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
     let (h, m) = (secs / 3600, secs % 3600 / 60);
