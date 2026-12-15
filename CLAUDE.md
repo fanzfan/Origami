@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Origami is a cross-platform (macOS / Windows) archive manager: Tauri 2 + Rust backend in `src-tauri/`, React 18 + TypeScript + Vite frontend in `src/`.
+Origami is a cross-platform (macOS / Windows) archive manager: Tauri 2 + Rust backend in `src-tauri/`, React 18 + TypeScript + Vite frontend in `src/`. The archive engine is a separate, Tauri-free crate in `crates/core/` (`origami-core`), a member of the Cargo workspace rooted at `src-tauri/Cargo.toml`.
 
 The rules shared by every coding agent (verification, cross-platform checklists, i18n, code conventions) live in `AGENTS.md` and are imported below. Add rules that apply to all agents there, not here; this file only adds commands and the architecture that takes several files to piece together.
 
@@ -20,13 +20,14 @@ cd src-tauri && cargo check
 Tests are Rust-only (there are no frontend tests):
 
 ```bash
-cd src-tauri && cargo test                                           # unit + integration tests
-cd src-tauri && cargo test --lib                                     # unit tests only: archive/{mod,list,volume}.rs + lib.rs
+cd src-tauri && cargo test                                           # unit + integration tests, app and engine (both are default-members)
+cd src-tauri && cargo test --lib                                     # unit tests only: crates/core/src/*.rs + lib.rs
 cd src-tauri && cargo test --test engine                             # create/list/extract/edit round-trips per format
+cd src-tauri && cargo test -p origami-core                           # engine only; doesn't build Tauri
 cd src-tauri && cargo test --lib content_wins_over_wrong_extension   # one test, by name filter
 ```
 
-- `tests/engine.rs` calls the `archive::*` functions directly with `tauri::test::mock_app()`. When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `archive/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift.
+- `crates/core/tests/engine.rs` calls the engine functions directly with `Ctx::silent()` (no Tauri). When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `crates/core/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift. The RAR tests (`rar_volumes`, `rar_preview_limit`) live there too.
 - `tests/services.rs` (Finder Quick Actions; it shells out to `plutil`) is `#![cfg(target_os = "macos")]` and runs 0 tests elsewhere.
 - On Windows, integration-test binaries need the Common Controls v6 manifest that tauri-build only embeds into bin targets. `build.rs` adds it to test targets; without it, the test exe dies at startup with `STATUS_ENTRYPOINT_NOT_FOUND` (`TaskDialogIndirect`).
 
@@ -61,16 +62,17 @@ Never drive work from the hidden `main` window. On Windows, a hidden WebView2 ma
 
 ### Jobs, progress, errors
 
-- Long operations (extract, create, add/remove, test) take a frontend-generated `jobId` (`newJobId()` in `api.ts`). `Jobs` maps it to a cancel `AtomicBool` (`cancel_job`), and the work runs in `spawn_blocking` with `archive::extract::Ctx { app, cancel }`.
-- Progress uses a single global `job-progress` event (`{jobId, current, total, file, done}`), emitted with throttling by the `Tracker` in `extract.rs` and consumed through `api.onProgress`. Listeners must filter by `jobId`.
-- Errors reach the frontend as strings. `err_str` reduces any error chain containing `PASSWORD_REQUIRED` or `CANCELLED` to exactly that token, and the frontend compares against these tokens to show the password prompt or the "cancelled" toast. Backend code that hits either condition must raise the same token (`anyhow::bail!("CANCELLED")`).
+- Long operations (extract, create, add/remove, test) take a frontend-generated `jobId` (`newJobId()` in `api.ts`). `Jobs` maps it to a `CancelToken` (`cancel_job`), and the work runs in `spawn_blocking` with an engine `Ctx` built by `job_ctx` in `lib.rs` (progress sink + cancel token).
+- Progress uses a single global `job-progress` event (`{jobId, current, total, file, done}`). The engine reports through the `ProgressSink` trait (throttled by the `Tracker` in `crates/core/src/extract.rs`); `EmitProgress` in `lib.rs` is the only adapter and turns each report into that event, consumed through `api.onProgress`. Listeners must filter by `jobId`.
+- Engine entry points return `origami_core::Error` (`PasswordRequired`, `Cancelled`, `MissingVolumes`, `SpannedZipUnsupported`, `SplitArchiveReadonly`, `Other(anyhow::Error)`). Each variant's `Display` is the token the frontend compares against (`PASSWORD_REQUIRED`, `CANCELLED`, `MISSING_VOLUMES: …`, …). Inside the engine, code stays on `anyhow` and raises the typed variant (`return Err(Error::Cancelled.into())`, or `Error::Cancelled.into_io()` inside `Read`/`Write`); `Error::classify` at the public boundary finds it anywhere in the chain. Errors reach the frontend as strings via `engine_err` / `err_str` in `lib.rs`, unchanged from before the split.
 - Passwords: list/extract take an explicit `password` plus `passwords::LazyPasswords`, which reads the credential store only after the explicit password fails, so opening an archive doesn't trigger a Keychain prompt. A successful extract with a typed password saves it (`passwords::add` + `mark_used`).
 
-### Archive engine (`src-tauri/src/archive/`)
+### Archive engine (`crates/core/`, re-exported in the app as `archive`)
 
 - `detect_format` (`mod.rs`) trusts content over the extension. It sniffs magic bytes. For single-stream `.gz/.bz2/.xz/.zst` it decompresses the first 512 bytes to decide between tar and a single file. It also scans for 7z/RAR signatures behind SFX stubs, and treats a file as zip only if its central directory actually opens. The frontend checks the extension first (no IO) and calls `probe_archive` only when the name is inconclusive.
 - Split volumes (`volume.rs`): the format comes from the logical name (`foo.7z.001` → `foo.7z`). `VolumeKind` is `numeric` (`.001`), `rarPart`, `rarOld`, or `zipSpanned`, and `ArchiveInfo.volumes` lists any missing parts.
 - Every extracted path goes through `sanitize_rel_path`, which strips absolute prefixes and `..`. When writing entry names, join path `.components()` with `/`; `to_string_lossy()` on a `PathBuf` produces backslash entry names on Windows.
+- No Tauri dependency: keep it that way. Long operations take `&Ctx` (`Arc<dyn ProgressSink>` + `CancelToken`); fallback passwords come in as `LazyPasswords`, whose provider closure the app supplies (`passwords::candidates`).
 - Non-UTF-8 entry names are decoded by `encoding.rs`: `chardetng` when `encoding == "auto"`, otherwise the explicit GBK / Big5 / Shift-JIS choice.
 - Serialized structs use `#[serde(rename_all = "camelCase")]`, and `src/api.ts` mirrors them by hand. Change both sides together.
 

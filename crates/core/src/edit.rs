@@ -1,3 +1,4 @@
+use crate::Error;
 use super::create::{self, CreateOptions, SourceFile};
 use super::extract::{self, selected, Ctx, ExtractOptions, Tracker};
 use super::{detect_format, sanitize_rel_path, Format};
@@ -15,7 +16,17 @@ pub struct EditOptions {
 
 /// 把文件/目录添加到压缩包内 `dir` 目录下（"" = 根目录）。
 pub fn add_files(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
+    archive_path: &Path,
+    sources: &[String],
+    dir: &str,
+    opts: &EditOptions,
+) -> crate::Result<()> {
+    add_files_inner(ctx, archive_path, sources, dir, opts).map_err(Error::classify)
+}
+
+fn add_files_inner(
+    ctx: &Ctx,
     archive_path: &Path,
     sources: &[String],
     dir: &str,
@@ -33,7 +44,16 @@ pub fn add_files(
 
 /// 从压缩包中删除条目（目录条目会连同其子项一起删除）。
 pub fn remove_entries(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
+    archive_path: &Path,
+    entries: &[String],
+    opts: &EditOptions,
+) -> crate::Result<()> {
+    remove_entries_inner(ctx, archive_path, entries, opts).map_err(Error::classify)
+}
+
+fn remove_entries_inner(
+    ctx: &Ctx,
     archive_path: &Path,
     entries: &[String],
     opts: &EditOptions,
@@ -45,7 +65,7 @@ pub fn remove_entries(
 }
 
 fn edit(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     remove: &[String],
     add: &[SourceFile],
@@ -53,7 +73,7 @@ fn edit(
 ) -> anyhow::Result<()> {
     // 分卷包的增删要整包重切，语义与卷边界都难以保证，明确拒绝而不是写坏文件。
     if super::volume::detect(archive_path).is_some_and(|s| s.is_split()) {
-        anyhow::bail!("SPLIT_ARCHIVE_READONLY");
+        return Err(Error::SplitArchiveReadonly.into());
     }
     let format = detect_format(archive_path)?;
     match format {
@@ -83,7 +103,7 @@ fn format_str(format: Format) -> &'static str {
 /// ZIP：原条目用 raw copy 重建到新文件（保留压缩方式与加密，无需密码），
 /// 再追加新增文件，最后原子替换。
 fn edit_zip(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     remove: &[String],
     add: &[SourceFile],
@@ -152,7 +172,7 @@ fn edit_zip(
 
 /// 7Z / TAR 系：解包到临时目录 → 增删 → 重新打包 → 原子替换。
 fn edit_rebuild(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     format: Format,
     remove: &[String],
