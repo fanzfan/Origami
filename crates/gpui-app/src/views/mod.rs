@@ -2,3 +2,4 @@
 pub mod browser;
 pub mod explorer;
 pub mod preview;
+pub mod welcome;
