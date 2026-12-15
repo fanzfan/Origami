@@ -5,3 +5,4 @@ src-tauri/gen/
 .DS_Store
 build*.log
 .test-samples/
+crates/gpui-app/target/
