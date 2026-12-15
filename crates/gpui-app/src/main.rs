@@ -181,6 +181,8 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
         cx.new(|cx| {
             let mut view = MiniWindow::new(tasks, cx);
             view.observe_appearance(window, cx);
+            // 铺满整窗的卡片：Win11 描边染成卡片色并保持圆角（同 Tauri 版迷你窗）。
+            platform::material::set_border_color(theme::palette(cx).bg_elev, window);
             view
         })
     })

@@ -130,6 +130,18 @@ impl OrigamiWindow {
             AppAction::Remove(entries) => self.run_remove(entries, window, cx),
             AppAction::EncodingChanged(enc) => self.reopen_with_encoding(enc, window, cx),
             AppAction::NavigateFs(path) => {
+                // 路径栏里手输的可能是文件：归档就打开，普通文件则进入它所在的目录。
+                let p = PathBuf::from(&path);
+                if !path.is_empty() && p.is_file() {
+                    if jobs::is_archive_name(&p) || origami_core::detect_format(&p).is_ok() {
+                        self.open_archive(p, None, None, window, cx);
+                    } else {
+                        let parent = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                        self.close_archive(cx);
+                        self.browse(Some(parent), window, cx);
+                    }
+                    return;
+                }
                 self.close_archive(cx);
                 self.browse(Some(path), window, cx);
             }
@@ -745,25 +757,15 @@ impl OrigamiWindow {
             return;
         }
         self.material_key = Some(key);
-        // 先用 GPUI 自带的背景外观打底（亚克力 → 模糊，云母 → Mica），
-        // 再交给平台模块细调（可调透明度的亚克力等）。
-        window.set_background_appearance(match s.material.as_str() {
-            "acrylic" => WindowBackgroundAppearance::Blurred,
-            "mica" => WindowBackgroundAppearance::MicaBackdrop,
-            _ => WindowBackgroundAppearance::Opaque,
-        });
+        // 背景外观与可调透明度的亚克力都由平台模块处理。
         crate::platform::material::apply(&s, window, cx);
         cx.notify();
     }
 
-    /// 窗口底色的不透明度：无材质时不透明；亚克力按设置的色调不透明度；云母只留一层淡色。
+    /// 窗口底色的不透明度：材质生效时留一层 88% 的底色（同 Tauri 版 `.app` 的 CSS），否则不透明。
+    /// 亚克力的色调透明度已由平台模块施加在窗口上，这里不再叠加。
     fn surface_alpha(cx: &App) -> f32 {
-        let s = AppSettings::get(cx);
-        match s.material.as_str() {
-            "acrylic" => s.acrylic_opacity as f32 / 100.0,
-            "mica" => 0.35,
-            _ => 1.0,
-        }
+        crate::platform::material::root_background_alpha(AppSettings::get(cx))
     }
 
     // ---------------- 渲染 ----------------

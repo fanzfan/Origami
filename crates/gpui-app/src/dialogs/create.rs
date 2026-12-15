@@ -4,8 +4,6 @@
 //! - `CreateForm`：可嵌入的表单实体，确认 / 取消通过 `CreateFormEvent` 发出；
 //! - `open`：把表单放进 gpui-component 的对话框。
 
-// TODO(集成)：主窗口与 main.rs 接入这些入口前，它们暂未被调用；接入后删除这一行。
-#![allow(dead_code)]
 
 use super::extract::ui::{self, Opt, OptSelect};
 use crate::i18n::{tr, tr_count, tr_with};

@@ -165,10 +165,6 @@ impl ArchiveBrowser {
         }
     }
 
-    pub fn archive(&self) -> &LoadedArchive {
-        &self.archive
-    }
-
     // ---------------- 状态 ----------------
 
     fn recompute(&mut self) {

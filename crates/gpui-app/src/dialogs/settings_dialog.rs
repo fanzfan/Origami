@@ -4,8 +4,6 @@
 //! 分三组：通用（语言）、外观（模式、主题、缩放、字体、窗口材质与亚克力透明度）、
 //! 压缩与解压（默认等级、剔除垃圾文件、解压后打开目录）。
 
-// TODO(集成)：主窗口与 main.rs 接入这些入口前，它们暂未被调用；接入后删除这一行。
-#![allow(dead_code)]
 
 use super::extract::ui::{self, Opt, OptSelect};
 use crate::i18n::{tr, tr_with, LANGUAGE_OPTIONS};
@@ -251,7 +249,8 @@ impl Render for SettingsView {
                             .child(ui::hint(tr("settings.material.opacityHint"), cx)),
                     )
                 })
-        } else {
+                .into_any_element()
+        } else if crate::platform::material::supported() {
             toggle_row(
                 "material-effect",
                 s.material != "none",
@@ -260,6 +259,10 @@ impl Render for SettingsView {
                 |on, cx| AppSettings::update(cx, |s| s.material = if on { "acrylic" } else { "none" }.into()),
                 cx,
             )
+            .into_any_element()
+        } else {
+            // 其它平台没有窗口材质，不显示这一项。
+            div().into_any_element()
         };
 
         let (level_value, level_hint) = level_value_and_hint(s.level);

@@ -170,7 +170,7 @@ pub fn spawn(
 
 /// 回退密码：首次需要时才读系统凭据库（同 Tauri 版 `LazyPasswords::new(candidates)`）。
 pub fn lazy_passwords() -> LazyPasswords {
-    LazyPasswords::new(crate::platform::passwords::candidates)
+    crate::platform::passwords::lazy()
 }
 
 /// 解压参数；文件名编码为 auto。需要指定编码时用 [`extract_opts_with`]。

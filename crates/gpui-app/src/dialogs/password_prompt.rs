@@ -3,8 +3,6 @@
 //! 掩码输入（可切换显示）、回车确认、Esc / 取消回调 `None`，打开时自动聚焦输入框。
 //! 勾选“保存到密码管理器”时确认即写入密码库（同 Tauri 版 `api.pwAdd`）。
 
-// TODO(集成)：主窗口与 main.rs 接入这些入口前，它们暂未被调用；接入后删除这一行。
-#![allow(dead_code)]
 
 use super::extract::ui;
 use crate::i18n::tr;

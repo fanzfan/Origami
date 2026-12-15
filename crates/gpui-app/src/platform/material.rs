@@ -34,11 +34,6 @@ pub fn root_background_alpha(s: &Settings) -> f32 {
     }
 }
 
-/// 根节点应使用的背景色：主题背景色乘上 [`root_background_alpha`]。
-pub fn root_background(s: &Settings, cx: &App) -> Hsla {
-    cx.theme().background.opacity(root_background_alpha(s))
-}
-
 /// 亚克力不透明度（10..=95，单位 %）→ 0..=255，同 Tauri 版 `Math.round(v / 100 * 255)`。
 pub fn acrylic_alpha(opacity_percent: u8) -> u8 {
     let v = opacity_percent.clamp(crate::settings::ACRYLIC_OPACITY_MIN, crate::settings::ACRYLIC_OPACITY_MAX);

@@ -473,11 +473,6 @@ pub fn import_from_file(path: &Path, sep: Option<&str>) -> anyhow::Result<Import
     default_store().import_from_file(path, sep)
 }
 
-/// 批量新增（按指纹去重，含批内自去重）。
-pub fn add_many(list: Vec<String>) -> anyhow::Result<ImportReport> {
-    default_store().add_many(list)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

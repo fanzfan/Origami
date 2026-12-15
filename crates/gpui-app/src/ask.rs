@@ -8,8 +8,6 @@
 //! 与 Tauri 版的差别：解压遇到加密归档时不再转交主窗口，而是在本窗口弹输入密码框重试；
 //! 取消输入则跳过该归档。
 
-// TODO(集成)：主窗口与 main.rs 接入这些入口前，它们暂未被调用；接入后删除这一行。
-#![allow(dead_code)]
 
 use crate::dialogs::create::{CreateChoice, CreateForm, CreateFormEvent};
 use crate::dialogs::extract::ui;

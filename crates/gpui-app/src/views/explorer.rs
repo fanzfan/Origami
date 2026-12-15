@@ -117,10 +117,6 @@ impl FileExplorer {
         self.listing.path.clone()
     }
 
-    pub fn is_loading(&self) -> bool {
-        self.loading
-    }
-
     fn load(&mut self, path: Option<String>, keep_selection: bool, cx: &mut Context<Self>) {
         self.load_seq += 1;
         let seq = self.load_seq;

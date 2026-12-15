@@ -46,11 +46,6 @@ mod macassoc;
 #[allow(dead_code)]
 mod services;
 
-/// 当前操作系统："windows" / "macos" / "linux" …（同 Tauri 版 `app_platform`）。
-pub fn os() -> &'static str {
-    std::env::consts::OS
-}
-
 /// 在后台线程跑一段阻塞工作（凭据库、注册表、文件 IO），完成后回到该视图所在窗口收尾。
 /// 视图已关闭时结果被丢弃。
 pub fn run_bg<V: 'static, R: Send + 'static>(
