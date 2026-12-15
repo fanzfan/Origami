@@ -35,6 +35,8 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDicti
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 winreg = "0.52"
+# 从 GPUI 窗口取 HWND（Windows Hello 对话框归属、亚克力材质）；与 GPUI 用的是同一版本。
+raw-window-handle = "0.6"
 windows = { version = "0.58", features = [
     "Security_Credentials_UI",
     "Foundation",
