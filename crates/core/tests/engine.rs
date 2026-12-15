@@ -1,17 +1,13 @@
-use origami_lib::archive::create::{create, CreateOptions};
-use origami_lib::archive::extract::{extract, test_archive, Ctx, ExtractOptions};
-use origami_lib::archive::list::{list, ListOptions};
-use origami_lib::passwords::LazyPasswords;
+use origami_core::create::{create, CreateOptions};
+use origami_core::extract::{extract, test_archive, ExtractOptions};
+use origami_core::list::{list, ListOptions};
+use origami_core::{CancelToken, Ctx, LazyPasswords, NoProgress, Progress};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-fn ctx(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> Ctx<'_, tauri::test::MockRuntime> {
-    Ctx {
-        app,
-        cancel: Arc::new(AtomicBool::new(false)),
-    }
+fn ctx() -> Ctx {
+    Ctx::silent()
 }
 
 fn make_sources(dir: &Path) -> Vec<String> {
@@ -86,8 +82,6 @@ fn roundtrip_mt(
     method: &str,
     threads: usize,
 ) {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_sources(tmp.path());
     let dest = tmp.path().join(format!("out.{ext}"));
@@ -95,7 +89,7 @@ fn roundtrip_mt(
     let mut copts = create_opts(format, password);
     copts.method = method.into();
     copts.threads = threads;
-    create(&ctx(handle), &dest, &sources, &copts).unwrap();
+    create(&ctx(), &dest, &sources, &copts).unwrap();
     assert!(dest.exists(), "{format}: archive not created");
 
     let info = list(&dest, &list_opts(password)).unwrap();
@@ -108,7 +102,7 @@ fn roundtrip_mt(
 
     let out = tmp.path().join("extracted");
     fs::create_dir_all(&out).unwrap();
-    let final_dest = extract(&ctx(handle), &dest, &out, &extract_opts(password, true)).unwrap();
+    let final_dest = extract(&ctx(), &dest, &out, &extract_opts(password, true)).unwrap();
     let base = PathBuf::from(&final_dest);
     // smart mode with two top-level roots -> wraps in "out" folder
     assert!(base.ends_with("out"), "{format}: smart dir expected, got {final_dest}");
@@ -119,7 +113,7 @@ fn roundtrip_mt(
     assert!(base.join("单独文件.md").exists(), "{format}: second source missing");
 
     // integrity test
-    test_archive(&ctx(handle), &dest, "t", password.map(String::from), LazyPasswords::none()).unwrap();
+    test_archive(&ctx(), &dest, "t", password.map(String::from), LazyPasswords::none()).unwrap();
 }
 
 #[test]
@@ -168,14 +162,12 @@ fn plain_tar_roundtrip() {
 }
 
 fn zip_thread_roundtrip(threads: usize) {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_many_small_sources(tmp.path());
     let dest = tmp.path().join(format!("threads-{threads}.zip"));
     let mut opts = create_opts("zip", None);
     opts.threads = threads;
-    create(&ctx(handle), &dest, &sources, &opts).unwrap();
+    create(&ctx(), &dest, &sources, &opts).unwrap();
 
     let info = list(&dest, &list_opts(None)).unwrap();
     for i in 0..8 {
@@ -188,7 +180,7 @@ fn zip_thread_roundtrip(threads: usize) {
 
     let out = tmp.path().join("extracted");
     fs::create_dir_all(&out).unwrap();
-    extract(&ctx(handle), &dest, &out, &extract_opts(None, false)).unwrap();
+    extract(&ctx(), &dest, &out, &extract_opts(None, false)).unwrap();
     for i in 0..8 {
         let path = out.join(format!("many-small-files/file-{i}.txt"));
         assert_eq!(
@@ -208,8 +200,6 @@ fn zip_threads_one_and_two_roundtrip() {
 
 #[test]
 fn zip_parallel_incompressible_entries_roundtrip() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("random-data");
     fs::create_dir_all(&root).unwrap();
@@ -232,11 +222,11 @@ fn zip_parallel_incompressible_entries_roundtrip() {
     let dest = tmp.path().join("random.zip");
     let mut opts = create_opts("zip", None);
     opts.threads = 2;
-    create(&ctx(handle), &dest, &sources, &opts).unwrap();
+    create(&ctx(), &dest, &sources, &opts).unwrap();
 
     let out = tmp.path().join("extracted");
     fs::create_dir_all(&out).unwrap();
-    extract(&ctx(handle), &dest, &out, &extract_opts(None, false)).unwrap();
+    extract(&ctx(), &dest, &out, &extract_opts(None, false)).unwrap();
     for (file_index, bytes) in expected.iter().enumerate() {
         assert_eq!(
             fs::read(out.join(format!("random-data/random-{file_index}.bin"))).unwrap(),
@@ -248,19 +238,18 @@ fn zip_parallel_incompressible_entries_roundtrip() {
 
 #[test]
 fn zip_parallel_cancel_removes_partial_output() {
-    let app = tauri::test::mock_app();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_many_small_sources(tmp.path());
     let dest = tmp.path().join("cancelled.zip");
     let mut opts = create_opts("zip", None);
     opts.threads = 2;
-    let ctx = Ctx {
-        app: app.handle(),
-        cancel: Arc::new(AtomicBool::new(true)),
-    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let ctx = Ctx::new(Arc::new(NoProgress), cancel);
 
     let error = create(&ctx, &dest, &sources, &opts).unwrap_err();
-    assert!(format!("{error:#}").contains("CANCELLED"), "got {error:#}");
+    assert!(error.is_cancelled(), "got {error:#}");
+    assert_eq!(error.to_string(), "CANCELLED");
     assert!(!dest.exists(), "cancelled ZIP output should be removed");
 }
 
@@ -275,50 +264,45 @@ fn threaded_7z_and_tar_roundtrips() {
 
 #[test]
 fn zip_wrong_password_fails() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_sources(tmp.path());
     let dest = tmp.path().join("out.zip");
-    create(&ctx(handle), &dest, &sources, &create_opts("zip", Some("right"))).unwrap();
+    create(&ctx(), &dest, &sources, &create_opts("zip", Some("right"))).unwrap();
 
     let out = tmp.path().join("x");
     fs::create_dir_all(&out).unwrap();
-    let err = extract(&ctx(handle), &dest, &out, &extract_opts(Some("wrong"), true)).unwrap_err();
-    assert!(format!("{err}").contains("PASSWORD_REQUIRED"), "got: {err}");
+    let err = extract(&ctx(), &dest, &out, &extract_opts(Some("wrong"), true)).unwrap_err();
+    assert!(err.is_password_required(), "got: {err}");
+    assert_eq!(err.to_string(), "PASSWORD_REQUIRED");
 }
 
 #[test]
 fn fallback_password_is_tried() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_sources(tmp.path());
     let dest = tmp.path().join("out.7z");
-    create(&ctx(handle), &dest, &sources, &create_opts("7z", Some("hidden"))).unwrap();
+    create(&ctx(), &dest, &sources, &create_opts("7z", Some("hidden"))).unwrap();
 
     let out = tmp.path().join("x");
     fs::create_dir_all(&out).unwrap();
     let mut opts = extract_opts(None, true);
     opts.fallback_passwords = LazyPasswords::new(|| vec!["nope".into(), "hidden".into()]);
-    extract(&ctx(handle), &dest, &out, &opts).unwrap();
+    extract(&ctx(), &dest, &out, &opts).unwrap();
     assert!(out.join("out/数据目录/说明文件.txt").exists());
 }
 
 #[test]
 fn selective_extract() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_sources(tmp.path());
     let dest = tmp.path().join("out.zip");
-    create(&ctx(handle), &dest, &sources, &create_opts("zip", None)).unwrap();
+    create(&ctx(), &dest, &sources, &create_opts("zip", None)).unwrap();
 
     let out = tmp.path().join("x");
     fs::create_dir_all(&out).unwrap();
     let mut opts = extract_opts(None, false);
     opts.entries = vec!["数据目录/子目录".into()];
-    extract(&ctx(handle), &dest, &out, &opts).unwrap();
+    extract(&ctx(), &dest, &out, &opts).unwrap();
     assert!(out.join("数据目录/子目录/data.bin").exists());
     assert!(!out.join("数据目录/说明文件.txt").exists());
     assert!(!out.join("单独文件.md").exists());
@@ -326,8 +310,6 @@ fn selective_extract() {
 
 #[test]
 fn exclude_junk_skips_system_files() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("项目");
     fs::create_dir_all(root.join("__MACOSX")).unwrap();
@@ -347,7 +329,7 @@ fn exclude_junk_skips_system_files() {
         let dest = tmp.path().join(file);
         let mut opts = create_opts("zip", None);
         opts.exclude_junk = exclude_junk;
-        create(&ctx(handle), &dest, &sources, &opts).unwrap();
+        create(&ctx(), &dest, &sources, &opts).unwrap();
         list(&dest, &list_opts(None))
             .unwrap()
             .entries
@@ -372,15 +354,13 @@ fn exclude_junk_skips_system_files() {
 
 #[test]
 fn smart_extract_single_root_no_wrap() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("only");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("a.txt"), "x").unwrap();
     let dest = tmp.path().join("single.zip");
     create(
-        &ctx(handle),
+        &ctx(),
         &dest,
         &[root.to_string_lossy().to_string()],
         &create_opts("zip", None),
@@ -389,7 +369,7 @@ fn smart_extract_single_root_no_wrap() {
 
     let out = tmp.path().join("x");
     fs::create_dir_all(&out).unwrap();
-    let final_dest = extract(&ctx(handle), &dest, &out, &extract_opts(None, true)).unwrap();
+    let final_dest = extract(&ctx(), &dest, &out, &extract_opts(None, true)).unwrap();
     // single root "only" -> no wrapper folder
     assert_eq!(PathBuf::from(final_dest), out);
     assert!(out.join("only/a.txt").exists());
@@ -397,8 +377,6 @@ fn smart_extract_single_root_no_wrap() {
 
 #[test]
 fn volume_split_and_preview() {
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
     let tmp = tempfile::tempdir().unwrap();
     let big = tmp.path().join("big.bin");
     fs::write(&big, vec![7u8; 300 * 1024]).unwrap();
@@ -407,7 +385,7 @@ fn volume_split_and_preview() {
     opts.volume_size = 100 * 1024;
     opts.level = 0; // store so it stays big
     let first = create(
-        &ctx(handle),
+        &ctx(),
         &dest,
         &[big.to_string_lossy().to_string()],
         &opts,
@@ -423,13 +401,13 @@ fn volume_split_and_preview() {
     fs::write(txtdir.join("hello.txt"), "预览内容 OK").unwrap();
     let dest2 = tmp.path().join("p.zip");
     create(
-        &ctx(handle),
+        &ctx(),
         &dest2,
         &[txtdir.join("hello.txt").to_string_lossy().to_string()],
         &create_opts("zip", None),
     )
     .unwrap();
-    let pv = origami_lib::archive::preview::preview_entry(
+    let pv = origami_core::preview::preview_entry(
         &dest2,
         "hello.txt",
         None,
@@ -456,13 +434,11 @@ fn sevenz_method_roundtrips() {
 }
 
 fn edit_roundtrip(format: &str, ext: &str, password: Option<&str>) {
-    use origami_lib::archive::edit::{add_files, remove_entries, EditOptions};
-    let app = tauri::test::mock_app();
-    let handle = app.handle();
+    use origami_core::edit::{add_files, remove_entries, EditOptions};
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_sources(tmp.path());
     let dest = tmp.path().join(format!("e.{ext}"));
-    create(&ctx(handle), &dest, &sources, &create_opts(format, password)).unwrap();
+    create(&ctx(), &dest, &sources, &create_opts(format, password)).unwrap();
 
     let eopts = EditOptions {
         job_id: "t".into(),
@@ -473,7 +449,7 @@ fn edit_roundtrip(format: &str, ext: &str, password: Option<&str>) {
     let newfile = tmp.path().join("新增.txt");
     fs::write(&newfile, "added content 新增").unwrap();
     add_files(
-        &ctx(handle),
+        &ctx(),
         &dest,
         &[newfile.to_string_lossy().to_string()],
         "数据目录",
@@ -482,7 +458,7 @@ fn edit_roundtrip(format: &str, ext: &str, password: Option<&str>) {
     .unwrap();
     // 删除原有文件与一个目录
     remove_entries(
-        &ctx(handle),
+        &ctx(),
         &dest,
         &["数据目录/子目录".into(), "单独文件.md".into()],
         &eopts,
@@ -507,7 +483,7 @@ fn edit_roundtrip(format: &str, ext: &str, password: Option<&str>) {
     // 解压验证内容
     let out = tmp.path().join("edited-out");
     fs::create_dir_all(&out).unwrap();
-    extract(&ctx(handle), &dest, &out, &extract_opts(password, false)).unwrap();
+    extract(&ctx(), &dest, &out, &extract_opts(password, false)).unwrap();
     let added = fs::read_to_string(out.join("数据目录/新增.txt")).unwrap();
     assert!(added.contains("新增"), "{format}: added content mismatch");
     assert!(out.join("数据目录/说明文件.txt").exists());
@@ -553,4 +529,28 @@ fn gbk_filename_detection() {
     let info = list(&dest, &list_opts(None)).unwrap();
     assert_eq!(info.entries.len(), 1);
     assert_eq!(info.entries[0].path, "中文文档.txt", "auto-detect GBK failed: {:?}", info.entries[0].path);
+}
+
+/// 进度经 `ProgressSink` 送达调用方：条目名、字节进度，最后一条 `done = true`。
+#[test]
+fn progress_is_reported_through_sink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sources = make_sources(tmp.path());
+    let dest = tmp.path().join("progress.zip");
+    let seen: Arc<Mutex<Vec<Progress>>> = Arc::default();
+    let sink = {
+        let seen = seen.clone();
+        move |p: &Progress| seen.lock().unwrap().push(p.clone())
+    };
+    let ctx = Ctx::new(Arc::new(sink), CancelToken::new());
+
+    create(&ctx, &dest, &sources, &create_opts("zip", None)).unwrap();
+    let out = tmp.path().join("progress-out");
+    extract(&ctx, &dest, &out, &extract_opts(None, false)).unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().all(|p| p.job_id == "t"), "{seen:?}");
+    let done: Vec<_> = seen.iter().filter(|p| p.done).collect();
+    assert_eq!(done.len(), 2, "create 与 extract 各结束一次: {seen:?}");
+    assert!(seen.last().unwrap().done);
 }

@@ -10,6 +10,8 @@
 //!    `foo.z01` + `foo.zip`。每一片自带卷头，不能简单拼接。RAR 由 unrar 自己续卷，
 //!    我们只要把第一卷的路径交给它；ZIP 跨卷 zip 库不支持，识别出来给一句人话提示。
 
+use crate::Error;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -89,7 +91,7 @@ pub fn open_reader(path: &Path) -> anyhow::Result<VolumeReader> {
         }
         Some(set) if set.kind == VolumeKind::ZipSpanned => {
             let _ = set;
-            anyhow::bail!("SPANNED_ZIP_UNSUPPORTED")
+            Err(Error::SpannedZipUnsupported.into())
         }
         Some(set) => Ok(VolumeReader::Single(BufReader::new(File::open(&set.first)?))),
         None => Ok(VolumeReader::Single(BufReader::new(File::open(path)?))),
@@ -108,7 +110,7 @@ pub fn ensure_complete(set: &VolumeSet) -> anyhow::Result<()> {
     if set.missing.is_empty() {
         return Ok(());
     }
-    anyhow::bail!("MISSING_VOLUMES: {}", set.missing.join(", "))
+    Err(Error::MissingVolumes(set.missing.clone()).into())
 }
 
 /// unrar 在列表自动续卷或处理文件续卷时，以 `EOpen@Read/Process` 报告缺少尾卷；

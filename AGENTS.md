@@ -7,8 +7,9 @@
 - `src/App.tsx`：主窗口、归档任务和全局快捷键；`src/main.tsx`：按查询参数选择主窗口、`MiniProgress` 或 `AskDialog`，并应用各窗口共用设置。
 - `src/components/`：文件浏览、归档浏览和各类对话框；`src/api.ts`：Tauri 命令与事件的类型封装；`src/settings.ts`：设置持久化。
 - `src/i18n/`：语言解析与中英文资源；`src/styles.css`：共用样式及平台、窗口差异。
-- `src-tauri/src/lib.rs`：命令注册、平台分派、任务与窗口生命周期；`archive/`：格式检测、列表、解压、创建、编辑、预览及分卷处理。
-- `src-tauri/src/` 下的平台模块负责文件关联、系统菜单、认证、凭据及窗口效果；`src-tauri/tests/` 存放 Rust 集成测试。
+- `src-tauri/src/lib.rs`：命令注册、平台分派、任务与窗口生命周期，以及引擎的进度、取消和错误适配。
+- `crates/core/`（`origami-core`）：归档引擎，格式检测、列表、解压、创建、编辑、预览及分卷处理；不依赖 Tauri，在应用里以 `archive` 名称引用。它是 `src-tauri/Cargo.toml` 工作区的成员，`crates/core/tests/` 存放引擎集成测试。
+- `src-tauri/src/` 下的平台模块负责文件关联、系统菜单、认证、凭据及窗口效果；`src-tauri/tests/` 存放应用层集成测试。
 - `src-tauri/tauri.conf.json`：应用、窗口与打包配置；`src-tauri/capabilities/default.json`：窗口和插件权限。
 - `finder-extension/`：macOS FinderSync 扩展；`windows-extension/`：Windows 11 顶层右键菜单及稀疏包，操作前阅读其 `README.md`。
 
@@ -51,7 +52,8 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - 跨平台命令保持统一接口，由 `#[cfg]` 分派到平台模块；不支持的平台返回安全默认值。平台依赖放在 `[target.'cfg(...)'.dependencies]` 下。
 - 主窗口以 `visible: false` 启动，挂载后调用 `frontend_ready`。无交互快捷任务由 `mini` 驱动，需要配置的任务由 `ask` 驱动。不要依赖隐藏的主窗口执行任务，也不要让多个窗口争抢会清空队列的 `take_pending_actions`。
 - 新增窗口标签或前端窗口、插件 API 调用时，核对 `capabilities/default.json` 的授权；`main.tsx` 中的共用初始化也要覆盖辅助窗口。
-- 解压、压缩等阻塞操作使用 `spawn_blocking`，通过 `Jobs`、`cancel_job` 和 `job-progress` 协作；事件监听必须按 `jobId` 过滤。保留 `PASSWORD_REQUIRED`、`CANCELLED` 错误标记，前端依赖它们选择交互流程。
+- 解压、压缩等阻塞操作使用 `spawn_blocking`，通过 `Jobs`、`cancel_job` 和 `job-progress` 协作；事件监听必须按 `jobId` 过滤。引擎只通过 `ProgressSink` 和 `CancelToken` 与应用交互，不要在 `crates/core` 中引入 Tauri。
+- 引擎错误使用 `origami_core::Error` 枚举，各变体的显示文本即 `PASSWORD_REQUIRED`、`CANCELLED` 等错误标记，前端依赖它们选择交互流程；新增需要前端分流的情况时，加变体而不是拼字符串。
 - 格式识别遵循内容优先于扩展名的逻辑，保留分卷检测和文件名编码处理。解压路径必须经过 `sanitize_rel_path`；写入归档条目名使用 `/` 分隔符，避免 Windows 路径产生反斜杠条目。
 - 单文件“用默认程序打开”通过 `extract_entry_to_temp` 解压到 `app_cache_dir`，再交给 opener。
 

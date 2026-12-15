@@ -1,3 +1,4 @@
+use crate::Error;
 use super::volume;
 use super::{detect_format, inner_name, ArchiveInfo, Entry, Format, VolumeInfo};
 use crate::encoding::decode_name;
@@ -12,7 +13,11 @@ pub struct ListOptions {
     pub fallback_passwords: crate::passwords::LazyPasswords,
 }
 
-pub fn list(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
+pub fn list(path: &Path, opts: &ListOptions) -> crate::Result<ArchiveInfo> {
+    list_inner(path, opts).map_err(Error::classify)
+}
+
+fn list_inner(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
     let format = detect_format(path)?;
     let mut info = match format {
         Format::Zip => list_zip(path, opts)?,
@@ -152,7 +157,7 @@ fn list_7z(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
             return Ok(info);
         }
     }
-    Err(anyhow::anyhow!("PASSWORD_REQUIRED"))
+    Err(anyhow::Error::from(Error::PasswordRequired))
 }
 
 /// 用单个密码尝试列出 RAR：Ok(Some)=成功，Ok(None)=密码错误，Err=致命错误。
@@ -209,7 +214,7 @@ fn list_rar(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
             return Ok(info);
         }
     }
-    Err(anyhow::anyhow!("PASSWORD_REQUIRED"))
+    Err(anyhow::Error::from(Error::PasswordRequired))
 }
 
 fn dos_to_unix(dos: u32) -> Option<i64> {

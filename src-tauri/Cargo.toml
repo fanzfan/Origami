@@ -3,6 +3,12 @@ name = "origami"
 version = "0.1.0"
 edition = "2021"
 
+[workspace]
+# 归档引擎在 crates/core（不依赖 Tauri）。列入 default-members，
+# 这样在 src-tauri 下直接 `cargo test` / `cargo clippy` 也会覆盖引擎。
+members = [".", "../crates/core"]
+default-members = [".", "../crates/core"]
+
 [lib]
 name = "origami_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -11,29 +17,16 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+origami-core = { path = "../crates/core" }
 anyhow = "1.0.102"
 base64 = "0.22.1"
-bzip2 = "0.6.1"
-chardetng = "1.0.0"
-encoding_rs = "0.8.35"
-filetime = "0.2.29"
-flate2 = "1.1.9"
 keyring = "3"
-liblzma = { version = "0.4.6", features = ["parallel"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
-sevenz-rust2 = { version = "0.21.0", features = ["compress", "aes256", "zstd", "deflate", "lz4", "brotli"] }
-tar = "0.4.46"
 tempfile = "3.27.0"
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
-thiserror = "2.0.18"
-time = "0.3.47"
-unrar = "0.5.8"
-walkdir = "2.5.0"
-zip = { version = "8.6.0", features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "ppmd", "time"] }
-zstd = { version = "0.13.3", features = ["zstdmt"] }
 tauri-plugin-drag = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -65,7 +58,3 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
-
-[dev-dependencies.tauri]
-version = "2"
-features = ["test"]

@@ -1,7 +1,8 @@
-pub mod archive;
+/// 归档引擎（独立 crate，不依赖 Tauri）。沿用原模块名，调用处无需改动。
+pub use origami_core as archive;
 #[cfg(not(target_os = "macos"))]
 pub mod cli;
-pub mod encoding;
+pub use origami_core::encoding;
 #[cfg(target_os = "macos")]
 pub mod macassoc;
 pub mod passwords;
@@ -18,30 +19,47 @@ pub mod winmat;
 pub mod winmenu;
 
 use archive::create::CreateOptions;
-use archive::extract::{Ctx, ExtractOptions};
+use archive::extract::ExtractOptions;
 use archive::list::ListOptions;
+use archive::{CancelToken, Ctx};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-pub struct Jobs(Mutex<HashMap<String, Arc<AtomicBool>>>);
+pub struct Jobs(Mutex<HashMap<String, CancelToken>>);
 
 impl Jobs {
-    fn register(&self, id: &str) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        self.0.lock().unwrap().insert(id.to_string(), flag.clone());
-        flag
+    fn register(&self, id: &str) -> CancelToken {
+        let token = CancelToken::new();
+        self.0.lock().unwrap().insert(id.to_string(), token.clone());
+        token
     }
     fn finish(&self, id: &str) {
         self.0.lock().unwrap().remove(id);
     }
     fn cancel(&self, id: &str) {
-        if let Some(f) = self.0.lock().unwrap().get(id) {
-            f.store(true, Ordering::Relaxed);
+        if let Some(token) = self.0.lock().unwrap().get(id) {
+            token.cancel();
         }
     }
+}
+
+/// 引擎进度 → 全局 `job-progress` 事件（负载 `{jobId, current, total, file, done}`，
+/// 前端按 jobId 过滤）。这是引擎与 Tauri 之间唯一的进度适配。
+struct EmitProgress<R: tauri::Runtime>(tauri::AppHandle<R>);
+
+impl<R: tauri::Runtime> archive::ProgressSink for EmitProgress<R> {
+    fn report(&self, progress: &archive::Progress) {
+        use tauri::Emitter;
+        let _ = self.0.emit("job-progress", progress);
+    }
+}
+
+/// 一个长任务的引擎上下文：进度发到前端，取消令牌来自 [`Jobs`]。
+fn job_ctx<R: tauri::Runtime>(app: &tauri::AppHandle<R>, cancel: CancelToken) -> Ctx {
+    Ctx::new(Arc::new(EmitProgress(app.clone())), cancel)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -261,6 +279,15 @@ fn spawn_ask_window(app: &tauri::AppHandle) -> Result<(), String> {
 
 type CmdResult<T> = Result<T, String>;
 
+/// 引擎错误 → 前端字符串。各变体的文本就是前端比对的标记
+/// （`PASSWORD_REQUIRED`、`CANCELLED`、`MISSING_VOLUMES: …` 等）。
+fn engine_err(e: archive::Error) -> String {
+    match e {
+        archive::Error::Other(e) => err_str(e),
+        typed => typed.to_string(),
+    }
+}
+
 fn err_str(e: anyhow::Error) -> String {
     let s = format!("{e:#}");
     if s.contains("PASSWORD_REQUIRED") {
@@ -301,7 +328,7 @@ async fn list_archive(
             encoding: encoding.unwrap_or_else(|| "auto".into()),
             fallback_passwords: fallbacks,
         };
-        archive::list::list(&PathBuf::from(path), &opts).map_err(err_str)
+        archive::list::list(&PathBuf::from(path), &opts).map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -325,7 +352,7 @@ async fn extract_archive(
     let jobs2 = jobs.inner().clone();
     let jid = job_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         let opts = ExtractOptions {
             job_id: jid,
             password: password.clone(),
@@ -341,7 +368,7 @@ async fn extract_archive(
                 passwords::mark_used(&app, pw);
             }
         }
-        r.map_err(err_str)
+        r.map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -368,7 +395,7 @@ async fn create_archive(
     let jobs2 = jobs.inner().clone();
     let jid = job_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         let opts = CreateOptions {
             job_id: jid,
             format,
@@ -384,7 +411,7 @@ async fn create_archive(
         if r.is_err() {
             let _ = std::fs::remove_file(&dest_path);
         }
-        r.map_err(err_str)
+        r.map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -407,7 +434,7 @@ async fn archive_add(
     let jobs2 = jobs.inner().clone();
     let jid = job_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         let opts = archive::edit::EditOptions {
             job_id: jid,
             password,
@@ -420,7 +447,7 @@ async fn archive_add(
             dir.as_deref().unwrap_or(""),
             &opts,
         )
-        .map_err(err_str)
+        .map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -442,13 +469,13 @@ async fn archive_remove(
     let jobs2 = jobs.inner().clone();
     let jid = job_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         let opts = archive::edit::EditOptions {
             job_id: jid,
             password,
             encoding: encoding.unwrap_or_else(|| "auto".into()),
         };
-        archive::edit::remove_entries(&ctx, &PathBuf::from(path), &entries, &opts).map_err(err_str)
+        archive::edit::remove_entries(&ctx, &PathBuf::from(path), &entries, &opts).map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -470,9 +497,9 @@ async fn test_archive(
     let jobs2 = jobs.inner().clone();
     let jid = job_id.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         archive::extract::test_archive(&ctx, &PathBuf::from(path), &jid, password, fallbacks)
-            .map_err(err_str)
+            .map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -497,7 +524,7 @@ async fn preview_entry(
             fallbacks,
             &encoding.unwrap_or_else(|| "auto".into()),
         )
-        .map_err(err_str)
+        .map_err(engine_err)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -647,7 +674,7 @@ async fn extract_entry_to_temp(
         let sub = format!("{:x}", seahash_like(&entry));
         let dest = base.join(sub);
         std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        let ctx = Ctx { app: &app, cancel };
+        let ctx = job_ctx(&app, cancel);
         let opts = ExtractOptions {
             job_id: jid,
             password: password.clone(),
@@ -656,7 +683,7 @@ async fn extract_entry_to_temp(
             entries: vec![entry.clone()],
             smart: false,
         };
-        archive::extract::extract(&ctx, &PathBuf::from(&path), &dest, &opts).map_err(err_str)?;
+        archive::extract::extract(&ctx, &PathBuf::from(&path), &dest, &opts).map_err(engine_err)?;
         let rel =
             archive::sanitize_rel_path(&entry).ok_or_else(|| "条目路径非法".to_string())?;
         let out = dest.join(rel);
@@ -722,7 +749,7 @@ async fn stage_entries_for_drag(
         // 全部已在暂存区 → 跳过解压，直接复用。
         if !outs.iter().all(|p| p.exists()) {
             std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-            let ctx = Ctx { app: &app, cancel };
+            let ctx = job_ctx(&app, cancel);
             let opts = ExtractOptions {
                 job_id: jid,
                 password,
@@ -731,7 +758,7 @@ async fn stage_entries_for_drag(
                 entries: entries.clone(),
                 smart: false,
             };
-            archive::extract::extract(&ctx, &src, &dest, &opts).map_err(err_str)?;
+            archive::extract::extract(&ctx, &src, &dest, &opts).map_err(engine_err)?;
         }
         let missing = outs.iter().any(|p| !p.exists());
         if missing {
