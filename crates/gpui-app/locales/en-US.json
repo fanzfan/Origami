@@ -167,6 +167,7 @@
  "passwords.prompt.placeholder": "Enter password",
  "passwords.prompt.save": "Save to the password manager and try it automatically next time",
  "passwords.prompt.confirm": "OK",
+ "gpui.passwords.prompt.wrong": "Wrong password. Please try again.",
  "passwords.io.import": "Import…",
  "passwords.io.export": "Export…",
  "passwords.io.separator": "Separator",

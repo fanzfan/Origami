@@ -1,8 +1,358 @@
 //! 设置（Tauri 版 `SettingsDialog`）。负责人：dialogs 模块。
 //! 直接读写 `crate::settings::AppSettings`，改动即时生效。
+//!
+//! 分三组：通用（语言）、外观（模式、主题、缩放、字体、窗口材质与亚克力透明度）、
+//! 压缩与解压（默认等级、剔除垃圾文件、解压后打开目录）。
 
+// TODO(集成)：主窗口与 main.rs 接入这些入口前，它们暂未被调用；接入后删除这一行。
+#![allow(dead_code)]
+
+use super::extract::ui::{self, Opt, OptSelect};
+use crate::i18n::{tr, tr_with, LANGUAGE_OPTIONS};
+use crate::settings::{self as st, AppSettings, Settings};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::select::{Select, SelectEvent};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+/// 语言选项的显示名：跟随系统用文案，其余用各语言自称（同 Tauri 版 LANGUAGE_OPTIONS.nativeName）。
+fn language_opt(value: &str) -> Opt {
+    match value {
+        "zh-CN" => Opt::text(value, "简体中文"),
+        "en-US" => Opt::text(value, "English"),
+        _ => Opt::key(value, "settings.language.system"),
+    }
+}
+
+/// 默认压缩等级的显示值与说明键（同 Tauri 版 levelValue / levelHint）。
+pub fn level_value_and_hint(level: u8) -> (String, &'static str) {
+    match level {
+        0 => (tr("settings.level.store"), "settings.level.storeHint"),
+        9 => (format!("9{}", tr("settings.level.highest")), "settings.level.highestHint"),
+        n => (n.to_string(), "settings.level.defaultHint"),
+    }
+}
+
+/// 窗口材质设置只在 Windows 上提供三选一；其他平台是一个开关。
+const IS_WINDOWS: bool = cfg!(target_os = "windows");
+
+struct SettingsView {
+    language: Entity<OptSelect>,
+    font: Entity<OptSelect>,
+    material: Entity<OptSelect>,
+    scale: Entity<SliderState>,
+    opacity: Entity<SliderState>,
+    level: Entity<SliderState>,
+    _subs: Vec<Subscription>,
+}
+
+/// 选中值变化时写入设置。
+fn on_select(
+    f: fn(&mut Settings, String),
+) -> impl FnMut(&mut SettingsView, &Entity<OptSelect>, &SelectEvent<Vec<Opt>>, &mut Window, &mut Context<SettingsView>) {
+    move |_, _, ev, _, cx| {
+        if let SelectEvent::Confirm(Some(v)) = ev {
+            let v = v.clone();
+            AppSettings::update(cx, |s| f(s, v));
+        }
+    }
+}
+
+/// 滑块拖动时写入设置。
+fn on_slider(
+    f: fn(&mut Settings, f32),
+) -> impl FnMut(&mut SettingsView, &Entity<SliderState>, &SliderEvent, &mut Window, &mut Context<SettingsView>) {
+    move |_, _, ev, _, cx| {
+        let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
+        let v = v.start();
+        AppSettings::update(cx, |s| f(s, v));
+    }
+}
+
+impl SettingsView {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let s = AppSettings::get(cx).clone();
+        let language = ui::select_state(LANGUAGE_OPTIONS.iter().map(|v| language_opt(v)).collect(), &s.language, window, cx);
+        let font = ui::select_state(
+            st::FONTS.iter().map(|(k, _)| Opt::key(*k, format!("settings.font.{k}"))).collect(),
+            &s.font,
+            window,
+            cx,
+        );
+        let material = ui::select_state(
+            st::MATERIALS.iter().map(|k| Opt::key(*k, format!("settings.material.{k}"))).collect(),
+            &s.material,
+            window,
+            cx,
+        );
+        let scale = cx.new(|_| {
+            SliderState::new().min(st::SCALE_MIN).max(st::SCALE_MAX).step(st::SCALE_STEP).default_value(s.scale)
+        });
+        // 界面上显示的是“透明度”= 100 - 色调不透明度，向右更透（同 Tauri 版）。
+        let opacity = cx.new(|_| {
+            SliderState::new()
+                .min((100 - st::ACRYLIC_OPACITY_MAX) as f32)
+                .max((100 - st::ACRYLIC_OPACITY_MIN) as f32)
+                .step(1.)
+                .default_value((100 - s.acrylic_opacity) as f32)
+        });
+        let level = cx.new(|_| SliderState::new().min(0.).max(9.).step(1.).default_value(s.level as f32));
+
+        let subs = vec![
+            cx.subscribe_in(&language, window, on_select(|s, v| s.language = v)),
+            cx.subscribe_in(&font, window, on_select(|s, v| s.font = v)),
+            cx.subscribe_in(&material, window, on_select(|s, v| s.material = v)),
+            cx.subscribe_in(&scale, window, on_slider(|s, v| s.scale = st::clamp_scale(v))),
+            cx.subscribe_in(&opacity, window, on_slider(|s, v| s.acrylic_opacity = 100 - v.round().clamp(0., 100.) as u8)),
+            cx.subscribe_in(&level, window, on_slider(|s, v| s.level = v.round().clamp(0., 9.) as u8)),
+            // 设置可能在别处改（主窗口 Ctrl+加减号缩放），这里跟着重绘。
+            cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
+        ];
+        Self { language, font, material, scale, opacity, level, _subs: subs }
+    }
+
+    /// 让滑块位置跟上设置值（按钮、快捷键改了缩放时）。
+    fn sync_sliders(&self, s: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let pairs = [
+            (&self.scale, s.scale),
+            (&self.opacity, (100 - s.acrylic_opacity) as f32),
+            (&self.level, s.level as f32),
+        ];
+        for (slider, v) in pairs {
+            if (slider.read(cx).value().start() - v).abs() > 0.001 {
+                slider.update(cx, |st, cx| st.set_value(v, window, cx));
+            }
+        }
+    }
+
+    fn set_scale(v: f32, cx: &mut App) {
+        AppSettings::update(cx, |s| s.scale = st::clamp_scale(v));
+    }
+}
+
+/// 开关行：左侧标题 + 说明，右侧开关（`.toggle-row`）。
+fn toggle_row(
+    id: &'static str,
+    checked: bool,
+    label: String,
+    hint: String,
+    on_change: impl Fn(bool, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .gap_3()
+        .items_start()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_sm().child(label))
+                .child(ui::hint(hint, cx)),
+        )
+        .child(Switch::new(id).checked(checked).on_click(move |v: &bool, _, cx| on_change(*v, cx)))
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = AppSettings::get(cx).clone();
+        self.sync_sliders(&s, window, cx);
+        let theme = cx.theme();
+        let (primary, border, muted) = (theme.primary, theme.border, theme.muted_foreground);
+
+        // ---- 外观模式：分段按钮 ----
+        let mode = h_flex().gap_1().children(st::MODES.iter().map(|key| {
+            let on = s.mode == *key;
+            let b = Button::new(SharedString::from(format!("mode-{key}")))
+                .small()
+                .flex_1()
+                .label(tr(&format!("settings.mode.{key}")));
+            let b = if on { b.primary() } else { b.outline() };
+            let key = key.to_string();
+            b.on_click(move |_, _, cx| {
+                let key = key.clone();
+                AppSettings::update(cx, |s| s.mode = key);
+            })
+        }));
+
+        // ---- 主题色块 ----
+        let themes = div().grid().grid_cols(3).gap_2().children(st::THEMES.iter().map(|(key, a, b)| {
+            let on = s.theme == *key;
+            let k = key.to_string();
+            h_flex()
+                .id(SharedString::from(format!("theme-{key}")))
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(if on { primary } else { border })
+                .when(on, |d| d.bg(primary.opacity(0.08)))
+                .cursor_pointer()
+                .hover(|d| d.border_color(primary.opacity(0.6)))
+                .on_click(move |_, _, cx| {
+                    let k = k.clone();
+                    AppSettings::update(cx, |s| s.theme = k);
+                })
+                .child(
+                    div()
+                        .size(px(14.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(linear_gradient(135., linear_color_stop(rgb(*a), 0.), linear_color_stop(rgb(*b), 1.))),
+                )
+                .child(div().text_xs().child(tr(&format!("settings.theme.{key}"))))
+        }));
+
+        // ---- 缩放 ----
+        let pct = (s.scale * 100.).round() as i32;
+        let scale_row = h_flex()
+            .gap_2()
+            .child(Button::new("scale-down").small().outline().label("－").on_click({
+                let v = s.scale - st::SCALE_STEP;
+                move |_, _, cx| SettingsView::set_scale(v, cx)
+            }))
+            .child(div().flex_1().child(Slider::new(&self.scale)))
+            .child(Button::new("scale-up").small().outline().label("＋").on_click({
+                let v = s.scale + st::SCALE_STEP;
+                move |_, _, cx| SettingsView::set_scale(v, cx)
+            }))
+            .child(
+                Button::new("scale-reset")
+                    .small()
+                    .outline()
+                    .label(tr("settings.scale.reset"))
+                    .on_click(|_, _, cx| SettingsView::set_scale(1.0, cx)),
+            );
+
+        // ---- 窗口材质 ----
+        let material = if IS_WINDOWS {
+            ui::field(tr("settings.material.label"), Select::new(&self.material), cx)
+                .child(ui::hint(tr("settings.material.windowsHint"), cx))
+                .when(s.material == "acrylic", |d| {
+                    d.child(
+                        v_flex()
+                            .pt_2()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(tr_with(
+                                        "settings.material.opacity",
+                                        &[("percent", (100 - s.acrylic_opacity).to_string())],
+                                    )),
+                            )
+                            .child(Slider::new(&self.opacity))
+                            .child(ui::hint(tr("settings.material.opacityHint"), cx)),
+                    )
+                })
+        } else {
+            toggle_row(
+                "material-effect",
+                s.material != "none",
+                tr("settings.material.effect"),
+                tr("settings.material.macHint"),
+                |on, cx| AppSettings::update(cx, |s| s.material = if on { "acrylic" } else { "none" }.into()),
+                cx,
+            )
+        };
+
+        let (level_value, level_hint) = level_value_and_hint(s.level);
+
+        let body = v_flex()
+            .gap_4()
+            .pr_2()
+            .child(ui::section(tr("settings.section.general"), cx))
+            .child(
+                ui::field(tr("settings.language.label"), Select::new(&self.language), cx)
+                    .child(ui::hint(tr("settings.language.hint"), cx)),
+            )
+            .child(ui::section(tr("settings.section.appearance"), cx))
+            .child(ui::field(tr("settings.appearanceMode"), mode, cx))
+            .child(ui::field(tr("settings.themeLabel"), themes, cx))
+            .child(
+                ui::field(tr_with("settings.scale.label", &[("percent", pct.to_string())]), scale_row, cx)
+                    .child(ui::hint(tr("settings.scale.hint"), cx)),
+            )
+            .child(ui::field(tr("settings.fontLabel"), Select::new(&self.font), cx))
+            .child(material)
+            .child(ui::section(tr("settings.section.archive"), cx))
+            .child(
+                ui::field(
+                    tr_with("settings.level.label", &[("value", level_value)]),
+                    Slider::new(&self.level),
+                    cx,
+                )
+                .child(ui::hint(tr(level_hint), cx)),
+            )
+            .child(toggle_row(
+                "exclude-junk",
+                s.exclude_junk,
+                tr("settings.excludeJunk.label"),
+                tr("settings.excludeJunk.hint"),
+                |on, cx| AppSettings::update(cx, |s| s.exclude_junk = on),
+                cx,
+            ))
+            .child(toggle_row(
+                "open-after-extract",
+                s.open_after_extract,
+                tr("settings.openAfterExtract.label"),
+                tr("settings.openAfterExtract.hint"),
+                |on, cx| AppSettings::update(cx, |s| s.open_after_extract = on),
+                cx,
+            ));
+
+        let max_body = (window.viewport_size().height - px(200.)).max(px(200.));
+        v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .pr_8()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(tr("settings.title"))),
+            )
+            .child(div().id("settings-body").overflow_y_scroll().max_h(max_body).child(body))
+            .child(
+                ui::footer(cx).child(
+                    Button::new("settings-done")
+                        .primary()
+                        .label(tr("common.done"))
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    }
+}
+
 pub fn open(window: &mut Window, cx: &mut App) {
-    let _ = (window, cx);
+    let view = cx.new(|cx| SettingsView::new(window, cx));
+    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(520.)).child(view.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{level_value_and_hint, st, tr};
+
+    #[test]
+    fn level_display() {
+        crate::i18n::set_language("en-US");
+        assert_eq!(level_value_and_hint(6), ("6".to_string(), "settings.level.defaultHint"));
+        assert_eq!(level_value_and_hint(0).1, "settings.level.storeHint");
+        assert!(level_value_and_hint(9).0.starts_with('9'));
+        for k in st::MATERIALS {
+            let key = format!("settings.material.{k}");
+            assert_ne!(tr(&key), key);
+        }
+        for (k, _) in st::FONTS {
+            let key = format!("settings.font.{k}");
+            assert_ne!(tr(&key), key);
+        }
+        for (k, _, _) in st::THEMES {
+            let key = format!("settings.theme.{k}");
+            assert_ne!(tr(&key), key);
+        }
+    }
 }
