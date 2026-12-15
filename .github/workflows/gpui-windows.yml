@@ -83,6 +83,13 @@ jobs:
           $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
           New-Item -ItemType Directory -Force dist | Out-Null
           $bmp.Save("$pwd/dist/screenshot.png")
+          # 主窗口标题，以及截图的 base64（分行写进日志，不下载产物也能核对界面）。
+          $p.Refresh()
+          Write-Host "主窗口标题：$($p.MainWindowTitle)"
+          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/dist/screenshot.png"))
+          Write-Host "SCREENSHOT-BEGIN"
+          for ($i = 0; $i -lt $b64.Length; $i += 4000) { Write-Host ("SHOT:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i))) }
+          Write-Host "SCREENSHOT-END"
           $alive = -not $p.HasExited
           if ($alive) { $p.Kill() }
           if (-not $alive) { throw "主窗口启动后就退出了，退出码 $($p.ExitCode)" }
