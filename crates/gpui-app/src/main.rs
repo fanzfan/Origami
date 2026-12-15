@@ -9,10 +9,19 @@
 // 发布版不弹控制台窗口。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ask;
+mod dialogs;
 mod i18n;
 mod jobs;
 mod main_window;
 mod mini;
+mod model;
+mod paths;
+mod platform;
+mod settings;
+mod theme;
+mod toast;
+mod views;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -109,6 +118,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
+            settings::AppSettings::init(cx);
             // 最后一个窗口关闭后退出（Windows 上 GPUI 默认不会自己退出）。
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

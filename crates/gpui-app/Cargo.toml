@@ -2,7 +2,7 @@
 name = "origami-gpui"
 version = "0.1.0"
 edition = "2021"
-description = "Origami 的 GPUI 原生界面（初版）：打开、浏览、解压、压缩归档，复用 origami-core 引擎"
+description = "Origami 的 GPUI 原生界面：打开、浏览、编辑、解压、压缩归档，复用 origami-core 引擎"
 publish = false
 
 # 独立工作区：GPUI 依赖树与 Tauri 应用分开锁定，互不影响。
@@ -18,6 +18,31 @@ origami-core = { path = "../core" }
 gpui-kit = "1"
 sys-locale = "0.3"
 time = { version = "0.3", features = ["local-offset"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+tempfile = "3"
+keyring = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphics"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDictionary"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+winreg = "0.52"
+windows = { version = "0.58", features = [
+    "Security_Credentials_UI",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Dwm",
+] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
