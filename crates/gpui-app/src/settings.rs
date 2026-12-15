@@ -175,8 +175,8 @@ impl AppSettings {
 
 /// 把当前设置应用到界面：语言、深浅模式、强调色、字体、缩放，然后刷新所有窗口。
 ///
-/// 由主窗口模块（shell）实现主题细节；这里先只做语言，保证编译与基本行为。
-/// 窗口材质（亚克力 / 云母）依赖具体窗口，见 `main_window` 的处理。
+/// 主题细节见 `theme::apply_theme`。窗口材质（亚克力 / 云母）依赖具体窗口，
+/// 由主窗口观察本全局的变化后调 `platform::material::apply`（见 `main_window`）。
 pub fn apply(cx: &mut App) {
     let s = AppSettings::get(cx).clone();
     crate::i18n::set_language(&s.language);
