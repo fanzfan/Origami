@@ -26,7 +26,7 @@ cd src-tauri && cargo test --test engine                             # create/li
 cd src-tauri && cargo test --lib content_wins_over_wrong_extension   # one test, by name filter
 ```
 
-- `tests/engine.rs` calls the `archive::*` functions directly with `tauri::test::mock_app()`. When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `archive/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift.
+- `tests/engine.rs` calls the `archive::*` functions directly with `Ctx::silent(cancel)` (or `Ctx::new` with a closure sink to collect progress); the engine needs no Tauri runtime. When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `archive/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift.
 - `tests/services.rs` (Finder Quick Actions; it shells out to `plutil`) is `#![cfg(target_os = "macos")]` and runs 0 tests elsewhere.
 - On Windows, integration-test binaries need the Common Controls v6 manifest that tauri-build only embeds into bin targets. `build.rs` adds it to test targets; without it, the test exe dies at startup with `STATUS_ENTRYPOINT_NOT_FOUND` (`TaskDialogIndirect`).
 
@@ -61,8 +61,8 @@ Never drive work from the hidden `main` window. On Windows, a hidden WebView2 ma
 
 ### Jobs, progress, errors
 
-- Long operations (extract, create, add/remove, test) take a frontend-generated `jobId` (`newJobId()` in `api.ts`). `Jobs` maps it to a cancel `AtomicBool` (`cancel_job`), and the work runs in `spawn_blocking` with `archive::extract::Ctx { app, cancel }`.
-- Progress uses a single global `job-progress` event (`{jobId, current, total, file, done}`), emitted with throttling by the `Tracker` in `extract.rs` and consumed through `api.onProgress`. Listeners must filter by `jobId`.
+- Long operations (extract, create, add/remove, test) take a frontend-generated `jobId` (`newJobId()` in `api.ts`). `Jobs` maps it to a cancel `AtomicBool` (`cancel_job`), and the work runs in `spawn_blocking` with an `archive::progress::Ctx { sink, cancel }` built by `job_ctx` in `lib.rs`.
+- Progress uses a single global `job-progress` event (`{jobId, current, total, file, done}`), consumed through `api.onProgress`. Listeners must filter by `jobId`. The engine never touches Tauri: the throttled `Tracker` in `archive/progress.rs` reports to a `ProgressSink`, and `TauriProgress` in `lib.rs` turns each `Progress` into that event. Keep `archive/` free of `tauri` imports.
 - Errors reach the frontend as strings. `err_str` reduces any error chain containing `PASSWORD_REQUIRED` or `CANCELLED` to exactly that token, and the frontend compares against these tokens to show the password prompt or the "cancelled" toast. Backend code that hits either condition must raise the same token (`anyhow::bail!("CANCELLED")`).
 - Passwords: list/extract take an explicit `password` plus `passwords::LazyPasswords`, which reads the credential store only after the explicit password fails, so opening an archive doesn't trigger a Keychain prompt. A successful extract with a typed password saves it (`passwords::add` + `mark_used`).
 

@@ -3,10 +3,36 @@ pub mod edit;
 pub mod extract;
 pub mod list;
 pub mod preview;
+pub mod progress;
 pub mod volume;
 
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// 惰性、按需读取的已存密码集合：只有真正需要试密码（打开/解压加密归档失败回退）时
+/// 才会去读系统凭据库（由宿主通过 provider 提供），且整次操作内只读一次（memoized）。避免「每次打开归档都弹钥匙串」。
+#[derive(Clone)]
+pub struct LazyPasswords(Arc<LazyInner>);
+
+struct LazyInner {
+    provider: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    cache: OnceLock<Vec<String>>,
+}
+
+impl LazyPasswords {
+    pub fn new(f: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(LazyInner { provider: Box::new(f), cache: OnceLock::new() }))
+    }
+    /// 空集合（无回退密码）。
+    pub fn none() -> Self {
+        Self::new(Vec::new)
+    }
+    /// 读取并缓存——首次调用才真正执行 provider（可能读凭据库）。
+    pub fn get(&self) -> &[String] {
+        self.0.cache.get_or_init(|| (self.0.provider)())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

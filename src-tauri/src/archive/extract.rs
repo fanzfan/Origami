@@ -1,146 +1,22 @@
+pub use super::progress::{CountingReader, Ctx, NoopSink, Progress, ProgressSink, Tracker};
 use super::volume;
 use super::{detect_format, inner_name, sanitize_rel_path, Format};
 use crate::encoding::decode_name;
 use anyhow::Context;
-use serde::Serialize;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tauri::Emitter;
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Progress {
-    pub job_id: String,
-    pub current: u64,
-    pub total: u64,
-    pub file: String,
-    pub done: bool,
-}
+use std::sync::atomic::Ordering;
 
 pub struct ExtractOptions {
     pub job_id: String,
     pub password: Option<String>,
-    pub fallback_passwords: crate::passwords::LazyPasswords,
+    pub fallback_passwords: crate::archive::LazyPasswords,
     pub encoding: String,
     /// Selected entry paths (decoded). Empty = all.
     pub entries: Vec<String>,
     /// Smart mode: create a subfolder unless the archive already has a single root.
     pub smart: bool,
-}
-
-pub struct Ctx<'a, R: tauri::Runtime> {
-    pub app: &'a tauri::AppHandle<R>,
-    pub cancel: Arc<AtomicBool>,
-}
-
-impl<R: tauri::Runtime> Ctx<'_, R> {
-    fn emit(&self, p: &Progress) {
-        let _ = self.app.emit("job-progress", p);
-    }
-}
-
-/// 字节级进度跟踪器，线程安全，发射限频 ~80ms。current/total 单位为字节。
-pub struct Tracker<R: tauri::Runtime> {
-    app: tauri::AppHandle<R>,
-    cancel: Arc<AtomicBool>,
-    job_id: String,
-    total: AtomicU64,
-    current: AtomicU64,
-    file: Mutex<String>,
-    last: Mutex<Instant>,
-}
-
-impl<R: tauri::Runtime> Tracker<R> {
-    pub fn new(ctx: &Ctx<R>, job_id: &str, total: u64) -> Arc<Self> {
-        Arc::new(Self {
-            app: ctx.app.clone(),
-            cancel: ctx.cancel.clone(),
-            job_id: job_id.to_string(),
-            total: AtomicU64::new(total),
-            current: AtomicU64::new(0),
-            file: Mutex::new(String::new()),
-            last: Mutex::new(Instant::now() - Duration::from_secs(1)),
-        })
-    }
-
-    pub fn check(&self) -> anyhow::Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            anyhow::bail!("CANCELLED");
-        }
-        Ok(())
-    }
-
-    pub fn set_file(&self, name: &str) {
-        *self.file.lock().unwrap() = name.to_string();
-        self.emit_throttled();
-    }
-
-    pub fn add(&self, n: u64) -> anyhow::Result<()> {
-        self.current.fetch_add(n, Ordering::Relaxed);
-        self.check()?;
-        self.emit_throttled();
-        Ok(())
-    }
-
-    fn emit_throttled(&self) {
-        {
-            let mut last = self.last.lock().unwrap();
-            if last.elapsed() < Duration::from_millis(80) {
-                return;
-            }
-            *last = Instant::now();
-        }
-        let _ = self.app.emit(
-            "job-progress",
-            &Progress {
-                job_id: self.job_id.clone(),
-                current: self.current.load(Ordering::Relaxed),
-                total: self.total.load(Ordering::Relaxed),
-                file: self.file.lock().unwrap().clone(),
-                done: false,
-            },
-        );
-    }
-
-    pub fn done(&self) {
-        let t = self.total.load(Ordering::Relaxed);
-        let _ = self.app.emit(
-            "job-progress",
-            &Progress {
-                job_id: self.job_id.clone(),
-                current: t,
-                total: t,
-                file: String::new(),
-                done: true,
-            },
-        );
-    }
-}
-
-/// 包装 Read，把读取的字节数计入 Tracker（取消时返回 io 错误，消息为 CANCELLED）。
-pub struct CountingReader<Rd, R: tauri::Runtime> {
-    inner: Rd,
-    tracker: Arc<Tracker<R>>,
-}
-
-impl<Rd: Read, R: tauri::Runtime> CountingReader<Rd, R> {
-    pub fn new(inner: Rd, tracker: Arc<Tracker<R>>) -> Self {
-        Self { inner, tracker }
-    }
-}
-
-impl<Rd: Read, R: tauri::Runtime> Read for CountingReader<Rd, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.tracker
-            .add(n as u64)
-            .map_err(|_| std::io::Error::other("CANCELLED"))?;
-        Ok(n)
-    }
 }
 
 pub(crate) fn selected(entries: &[String], path: &str) -> bool {
@@ -202,11 +78,7 @@ fn set_mtime(path: &Path, mtime: Option<i64>) {
     }
 }
 
-fn write_streamed<R: tauri::Runtime>(
-    t: &Tracker<R>,
-    reader: &mut dyn Read,
-    out_path: &Path,
-) -> anyhow::Result<u64> {
+fn write_streamed(t: &Tracker, reader: &mut dyn Read, out_path: &Path) -> anyhow::Result<u64> {
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -227,7 +99,7 @@ fn write_streamed<R: tauri::Runtime>(
 }
 
 pub fn extract(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     dest: &Path,
     opts: &ExtractOptions,
@@ -264,13 +136,7 @@ pub fn extract(
             dest.to_path_buf()
         }
     };
-    ctx.emit(&Progress {
-        job_id: opts.job_id.clone(),
-        current: 1,
-        total: 1,
-        file: String::new(),
-        done: true,
-    });
+    ctx.emit_done(&opts.job_id);
     Ok(final_dest.to_string_lossy().to_string())
 }
 
@@ -287,7 +153,7 @@ fn copy_plain(reader: &mut dyn Read, out_path: &Path) -> anyhow::Result<()> {
 // ---------------- ZIP ----------------
 
 fn extract_zip(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     dest: &Path,
     opts: &ExtractOptions,
@@ -401,7 +267,7 @@ fn extract_zip(
 // ---------------- 7Z ----------------
 
 fn extract_7z(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     dest: &Path,
     opts: &ExtractOptions,
@@ -481,7 +347,7 @@ fn extract_7z(
 // ---------------- RAR ----------------
 
 fn extract_rar(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     dest: &Path,
     opts: &ExtractOptions,
@@ -589,7 +455,7 @@ fn extract_rar(
 // ---------------- TAR ----------------
 
 fn extract_tar(
-    t: &Tracker<impl tauri::Runtime>,
+    t: &Tracker,
     reader: Box<dyn Read + Send>,
     archive_path: &Path,
     dest: &Path,
@@ -606,7 +472,7 @@ fn extract_tar(
         let list_opts = super::list::ListOptions {
             password: None,
             encoding: opts.encoding.clone(),
-            fallback_passwords: crate::passwords::LazyPasswords::none(),
+            fallback_passwords: crate::archive::LazyPasswords::none(),
         };
         let info = super::list::list(archive_path, &list_opts)?;
         let roots: Vec<String> = info
@@ -638,11 +504,11 @@ fn extract_tar(
 // ---------------- TEST ----------------
 
 pub fn test_archive(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     archive_path: &Path,
     job_id: &str,
     password: Option<String>,
-    fallbacks: crate::passwords::LazyPasswords,
+    fallbacks: crate::archive::LazyPasswords,
 ) -> anyhow::Result<()> {
     let format = detect_format(archive_path)?;
     let result = match format {
@@ -818,13 +684,7 @@ pub fn test_archive(
         }
     };
     if result.is_ok() {
-        ctx.emit(&Progress {
-            job_id: job_id.to_string(),
-            current: 1,
-            total: 1,
-            file: String::new(),
-            done: true,
-        });
+        ctx.emit_done(job_id);
     }
     result
 }

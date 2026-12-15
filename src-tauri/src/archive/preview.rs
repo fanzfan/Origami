@@ -108,7 +108,7 @@ pub fn preview_entry(
     archive_path: &Path,
     entry_path: &str,
     password: Option<String>,
-    fallbacks: crate::passwords::LazyPasswords,
+    fallbacks: crate::archive::LazyPasswords,
     encoding: &str,
 ) -> anyhow::Result<Preview> {
     let format = detect_format(archive_path)?;

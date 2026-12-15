@@ -9,7 +9,7 @@ pub struct ListOptions {
     pub password: Option<String>,
     pub encoding: String,
     /// 主密码失败时才惰性读取的已存密码（避免无谓地读凭据库 / 弹钥匙串）。
-    pub fallback_passwords: crate::passwords::LazyPasswords,
+    pub fallback_passwords: crate::archive::LazyPasswords,
 }
 
 pub fn list(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
@@ -305,7 +305,7 @@ fn list_single(path: &Path, _format: Format) -> anyhow::Result<ArchiveInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::passwords::LazyPasswords;
+    use crate::archive::LazyPasswords;
     use std::io::Write;
 
     fn make_tar() -> Vec<u8> {

@@ -50,11 +50,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 #[test]
 fn native_rar_extracts_complete_content_from_every_volume() {
-    let app = tauri::test::mock_app();
-    let ctx = Ctx {
-        app: app.handle(),
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let ctx = Ctx::silent(Arc::new(AtomicBool::new(false)));
     for padded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         write_parts(dir.path(), &[1, 2, 3], padded);
@@ -113,11 +109,7 @@ fn native_rar_reports_missing_last_volume_without_partial_success() {
     let path = part_path(dir.path(), 2, false);
     let error = preview_entry(&path, ENTRY, None, LazyPasswords::none(), "auto").err().expect("缺末卷时预览必须失败").to_string();
     assert_eq!(error, "RAR_VOLUME_REQUIRED");
-    let app = tauri::test::mock_app();
-    let ctx = Ctx {
-        app: app.handle(),
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let ctx = Ctx::silent(Arc::new(AtomicBool::new(false)));
     let opts = ExtractOptions {
         job_id: "rar-missing-tail".into(),
         password: None,
