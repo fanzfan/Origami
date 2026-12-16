@@ -1,36 +1,87 @@
-//! Origami 的 GPUI 原生界面（初版）。
+//! Origami 的 GPUI 原生界面。
 //!
 //! 启动方式与 Tauri 版的 `cli.rs` 一致：
-//! - `origami-gpui [归档]`：打开主窗口（可带一个归档直接打开）；
-//! - `origami-gpui --extract=smart|here|folder <归档…>`：只显示进度小窗，完成后退出；
-//! - `origami-gpui --compress=zip|7z|tar|tar.gz|… <文件…>`：同上，压缩成一个归档。
-//! `ask` 模式（弹设置窗）尚未实现，退回为打开主窗口。
+//! - `origami-gpui [路径…]`：打开主窗口；单个归档直接打开，其他（普通文件 / 文件夹 /
+//!   多个文件）进入新建压缩包（同 Tauri 版 `openOrCompress`）；
+//! - `origami-gpui --extract=smart|here|folder <归档…>`：只显示快捷任务小窗，完成后退出；
+//! - `origami-gpui --compress=zip|7z|tar|tar.gz|… <文件…>`：同上，压缩成一个归档；
+//! - `--extract=ask` / `--compress=ask`（或不带值的 `--extract` / `--compress`）：
+//!   弹出独立的解压 / 压缩设置窗口；
+//! - 也接受 `origami://create|extract?format=…&mode=…&p=<base64url 路径>` 深链。
 
 // 发布版不弹控制台窗口。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ask;
+mod dialogs;
 mod i18n;
+mod instance;
 mod jobs;
 mod main_window;
 mod mini;
+mod model;
+mod paths;
+mod platform;
+mod settings;
+mod shell;
+mod style;
+mod theme;
+mod toast;
+mod views;
 
-use gpui_kit::component::{Theme, ThemeMode};
+use ask::AskTask;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use main_window::OrigamiWindow;
 use mini::{MiniWindow, QuickTask};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// 命令行解析结果。
 #[derive(Debug, PartialEq)]
 enum Launch {
-    Main(Option<PathBuf>),
+    /// 打开主窗口，并按 openOrCompress 处理这些路径（可为空）。
+    Main(Vec<PathBuf>),
+    /// 快捷任务小窗。
     Quick(Vec<QuickTask>),
+    /// 需要用户设置的解压 / 压缩（独立 ask 窗口）。
+    Ask(AskLaunch),
 }
 
-impl PartialEq for QuickTask {
-    fn eq(&self, other: &Self) -> bool {
-        format!("{self:?}") == format!("{other:?}")
+/// `AskTask` 不实现 PartialEq（不归本模块），这里用自己的形状便于测试。
+#[derive(Debug, PartialEq)]
+enum AskLaunch {
+    Extract(Vec<PathBuf>),
+    Compress(Vec<PathBuf>),
+}
+
+/// 解析 `origami://create|extract?…` 深链：返回 (是否解压, format 或 mode, 路径)。
+fn parse_deep_link(s: &str) -> Option<(bool, String, Vec<PathBuf>)> {
+    use base64::Engine;
+    let rest = s.strip_prefix("origami://")?;
+    let (host, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let host = host.trim_end_matches('/');
+    if host != "create" && host != "extract" {
+        return None;
     }
+    let mut value = String::from("ask");
+    let mut paths = Vec::new();
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "format" if host == "create" => value = v.to_string(),
+            "mode" if host == "extract" => value = v.to_string(),
+            "p" => {
+                if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(v.trim_end_matches('=')) {
+                    if let Ok(s) = String::from_utf8(bytes) {
+                        paths.push(PathBuf::from(s));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (!paths.is_empty()).then_some((host == "extract", value, paths))
 }
 
 fn parse_args(args: &[String]) -> Launch {
@@ -46,69 +97,252 @@ fn parse_args(args: &[String]) -> Launch {
             extract = Some(rest.to_string());
         } else if a == "--extract" {
             extract = Some("ask".into());
+        } else if a.starts_with("origami://") {
+            if let Some((is_extract, value, p)) = parse_deep_link(a) {
+                if is_extract {
+                    extract = Some(value);
+                } else {
+                    format = Some(value);
+                }
+                paths.extend(p);
+            }
         } else if !a.starts_with("--") {
             paths.push(PathBuf::from(a));
         }
     }
     if paths.is_empty() {
-        return Launch::Main(None);
+        return Launch::Main(Vec::new());
     }
     // 优先级同 Tauri 版：--extract > --compress > 打开。
-    if let Some(mode) = extract.filter(|m| matches!(m.as_str(), "smart" | "here" | "folder")) {
-        return Launch::Quick(
-            paths.into_iter().map(|path| QuickTask::Extract { mode: mode.clone(), path }).collect(),
-        );
+    if let Some(mode) = extract {
+        return match mode.as_str() {
+            "ask" => Launch::Ask(AskLaunch::Extract(paths)),
+            "smart" | "here" | "folder" => {
+                Launch::Quick(paths.into_iter().map(|path| QuickTask::Extract { mode: mode.clone(), path }).collect())
+            }
+            _ => Launch::Main(paths),
+        };
     }
-    if let Some(f) = format.filter(|f| jobs::ext_for_format(f).is_some()) {
-        return Launch::Quick(vec![QuickTask::Compress { format: f, sources: paths }]);
+    if let Some(f) = format {
+        if f == "ask" {
+            return Launch::Ask(AskLaunch::Compress(paths));
+        }
+        if jobs::ext_for_format(&f).is_some() {
+            return Launch::Quick(vec![QuickTask::Compress { format: f, sources: paths }]);
+        }
     }
-    Launch::Main(paths.into_iter().next())
+    Launch::Main(paths)
 }
 
 /// 打开主窗口；`path` 有值时直接打开该归档。
 pub fn open_main_window(path: Option<PathBuf>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(980.), px(660.)), cx);
+    open_main_window_with(path.into_iter().collect(), cx);
+}
+
+/// 打开主窗口，并按 Tauri 版 `openOrCompress` 的规则处理这些路径：
+/// 单个归档 → 打开；其他 → 新建压缩包对话框。
+pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some("Origami".into());
+    // 红绿灯在加高后的标题栏里垂直居中（按钮高约 16px）。
+    titlebar.traffic_light_position = Some(point(px(14.), (style::TITLE_BAR_HEIGHT - px(16.)) / 2.));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some(i18n::t("app.title").into()), ..Default::default() }),
+        window_min_size: Some(size(px(760.), px(480.))),
+        titlebar: Some(titlebar),
         app_id: Some("dev.vela.origami".into()),
-        ..Default::default()
+        ..TitleBar::window_options()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             let mut view = OrigamiWindow::new(window, cx);
-            if let Some(p) = path {
-                view.open_path(p, None, cx);
+            if !paths.is_empty() {
+                view.open_or_compress(paths, window, cx);
             }
             view
-        })
+        });
+        cx.default_global::<Dispatcher>().main = Some((window.window_handle(), view.downgrade()));
+        view
     })
     .detach_and_log_err(cx);
 }
 
 fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(440.), px(150.)), cx);
+    // 同 Tauri 版：480×190，按界面缩放放大。
+    let scale = settings::AppSettings::get(cx).scale;
+    let bounds = Bounds::centered(None, size(px(480. * scale), px(190. * scale)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some(i18n::t("app.title").into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Origami".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
         is_resizable: false,
         is_minimizable: true,
         app_id: Some("dev.vela.origami".into()),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |_, cx| cx.new(|cx| MiniWindow::new(tasks, cx)))
-        .detach_and_log_err(cx);
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = MiniWindow::new(tasks, cx);
+            view.observe_appearance(window, cx);
+            // 铺满整窗的卡片：Win11 描边染成卡片色并保持圆角（同 Tauri 版迷你窗）。
+            platform::material::set_border_color(theme::palette(cx).bg_elev, window);
+            view
+        });
+        cx.default_global::<Dispatcher>().mini = Some(view.downgrade());
+        view
+    })
+    .detach_and_log_err(cx);
+}
+
+/// 快捷任务、ask 请求的合并时间窗。资源管理器多选后用右键菜单时，每个文件各起一个
+/// 进程，参数陆续转发过来；在这段时间内到达的同类请求合并成一个任务。
+const BATCH_WINDOW: Duration = Duration::from_millis(350);
+
+/// 主实例的启动请求调度（本进程的命令行和其他进程转发来的参数都走这里）。
+#[derive(Default)]
+struct Dispatcher {
+    /// 等待合并的快捷任务 / ask 请求。
+    batch: Vec<Launch>,
+    flush_scheduled: bool,
+    main: Option<(AnyWindowHandle, WeakEntity<OrigamiWindow>)>,
+    mini: Option<WeakEntity<MiniWindow>>,
+}
+
+impl Global for Dispatcher {}
+
+/// 合并一批请求：同格式的快捷压缩并成一个归档（源去重、保持顺序），快捷解压依次排队；
+/// ask 的压缩源并成一个窗口，ask 的解压归档并成一个队列。
+fn merge_batch(batch: Vec<Launch>) -> (Vec<QuickTask>, Vec<PathBuf>, Vec<PathBuf>) {
+    fn push_unique(into: &mut Vec<PathBuf>, from: Vec<PathBuf>) {
+        for p in from {
+            if !into.contains(&p) {
+                into.push(p);
+            }
+        }
+    }
+    let mut compress: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut extract: Vec<QuickTask> = Vec::new();
+    let (mut ask_extract, mut ask_compress) = (Vec::new(), Vec::new());
+    for launch in batch {
+        match launch {
+            Launch::Quick(tasks) => {
+                for task in tasks {
+                    match task {
+                        QuickTask::Compress { format, sources } => {
+                            match compress.iter_mut().find(|(f, _)| *f == format) {
+                                Some((_, all)) => push_unique(all, sources),
+                                None => {
+                                    let mut all = Vec::new();
+                                    push_unique(&mut all, sources);
+                                    compress.push((format, all));
+                                }
+                            }
+                        }
+                        t @ QuickTask::Extract { .. } => {
+                            if !extract.contains(&t) {
+                                extract.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            Launch::Ask(AskLaunch::Extract(p)) => push_unique(&mut ask_extract, p),
+            Launch::Ask(AskLaunch::Compress(p)) => push_unique(&mut ask_compress, p),
+            Launch::Main(_) => {}
+        }
+    }
+    let mut quick: Vec<QuickTask> =
+        compress.into_iter().map(|(format, sources)| QuickTask::Compress { format, sources }).collect();
+    quick.extend(extract);
+    (quick, ask_extract, ask_compress)
+}
+
+fn dispatch(launch: Launch, cx: &mut App) {
+    match launch {
+        Launch::Main(paths) => open_in_main(paths, cx),
+        other => {
+            let d = cx.default_global::<Dispatcher>();
+            d.batch.push(other);
+            if d.flush_scheduled {
+                return;
+            }
+            d.flush_scheduled = true;
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(BATCH_WINDOW).await;
+                let _ = cx.update(flush_batch);
+            })
+            .detach();
+        }
+    }
+}
+
+fn flush_batch(cx: &mut App) {
+    let d = cx.default_global::<Dispatcher>();
+    d.flush_scheduled = false;
+    let batch = std::mem::take(&mut d.batch);
+    let mini = d.mini.clone();
+    let (quick, ask_extract, ask_compress) = merge_batch(batch);
+    if !quick.is_empty() {
+        // 小窗还在跑：接到它的队列后面；已结束（或在报错 / 收尾）就另开一个。
+        let queued = mini
+            .and_then(|m| m.update(cx, |m, cx| m.enqueue(quick.clone(), cx)).ok())
+            .unwrap_or(false);
+        if !queued {
+            open_mini_window(quick, cx);
+        }
+    }
+    if !ask_extract.is_empty() {
+        ask::open_ask_window(AskTask::Extract(ask_extract), cx);
+    }
+    if !ask_compress.is_empty() {
+        ask::open_ask_window(AskTask::Compress(ask_compress), cx);
+    }
+    cx.activate(true);
+}
+
+/// 打开请求：主窗口已在就交给它并提到前面，否则新开一个。
+fn open_in_main(paths: Vec<PathBuf>, cx: &mut App) {
+    if let Some((handle, view)) = cx.default_global::<Dispatcher>().main.clone() {
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                let Some(view) = view.upgrade() else { return false };
+                if !paths.is_empty() {
+                    view.update(cx, |view, cx| view.open_or_compress(paths.clone(), window, cx));
+                }
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false);
+        if shown {
+            cx.activate(true);
+            return;
+        }
+    }
+    open_main_window_with(paths, cx);
+    cx.activate(true);
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let launch = parse_args(&args);
+    // 必须在起任何线程（包括单实例的监听线程）之前读本地时区。
     main_window::init_local_offset();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 已有实例在运行：把参数交给它，本进程直接退出。
+    let forwarded = match instance::acquire(&args) {
+        instance::Role::Forwarded => return,
+        instance::Role::Primary(rx) => rx,
+    };
+    let launch = parse_args(&args);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(shell::assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Light, None, cx);
+            shell::actions::init(cx);
+            // 读设置并应用语言 / 主题 / 字体 / 缩放。
+            settings::AppSettings::init(cx);
             // 最后一个窗口关闭后退出（Windows 上 GPUI 默认不会自己退出）。
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -116,17 +350,28 @@ fn main() {
                 }
             })
             .detach();
-            match launch {
-                Launch::Main(path) => open_main_window(path, cx),
-                Launch::Quick(tasks) => open_mini_window(tasks, cx),
-            }
+            dispatch(launch, cx);
             cx.activate(true);
+            // 其他进程转发来的参数（单实例）。
+            cx.spawn(async move |cx: &mut AsyncApp| loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let mut got = Vec::new();
+                while let Ok(args) = forwarded.try_recv() {
+                    got.push(args);
+                }
+                if got.is_empty() {
+                    continue;
+                }
+                cx.update(|cx| got.iter().for_each(|args| dispatch(parse_args(args), cx)));
+            })
+            .detach();
         });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, Launch, QuickTask};
+    use super::{merge_batch, parse_args, parse_deep_link, AskLaunch, Launch, QuickTask};
+    use std::path::PathBuf;
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -134,8 +379,9 @@ mod tests {
 
     #[test]
     fn parses_launch_modes() {
-        assert_eq!(parse_args(&[]), Launch::Main(None));
-        assert_eq!(parse_args(&args(&["a.zip"])), Launch::Main(Some("a.zip".into())));
+        assert_eq!(parse_args(&[]), Launch::Main(vec![]));
+        assert_eq!(parse_args(&args(&["a.zip"])), Launch::Main(vec!["a.zip".into()]));
+        assert_eq!(parse_args(&args(&["a", "b"])), Launch::Main(vec!["a".into(), "b".into()]));
         assert_eq!(
             parse_args(&args(&["--extract=smart", "a.zip", "b.7z"])),
             Launch::Quick(vec![
@@ -147,7 +393,54 @@ mod tests {
             parse_args(&args(&["--compress=7z", "x", "y"])),
             Launch::Quick(vec![QuickTask::Compress { format: "7z".into(), sources: vec!["x".into(), "y".into()] }])
         );
-        // ask 模式尚未实现，退回为打开主窗口。
-        assert_eq!(parse_args(&args(&["--extract=ask", "a.zip"])), Launch::Main(Some("a.zip".into())));
+        assert_eq!(parse_args(&args(&["--extract=ask", "a.zip"])), Launch::Ask(AskLaunch::Extract(vec!["a.zip".into()])));
+        assert_eq!(parse_args(&args(&["--extract", "a.zip"])), Launch::Ask(AskLaunch::Extract(vec!["a.zip".into()])));
+        assert_eq!(parse_args(&args(&["--compress=ask", "x"])), Launch::Ask(AskLaunch::Compress(vec!["x".into()])));
+        // 没有路径时只打开主窗口。
+        assert_eq!(parse_args(&args(&["--extract=smart"])), Launch::Main(vec![]));
+    }
+
+    #[test]
+    fn merges_forwarded_requests() {
+        // 多选后右键「压缩为 zip」：每个文件一个进程，合并成一个归档。
+        let batch = ["a", "b", "a"]
+            .iter()
+            .map(|p| parse_args(&args(&["--compress=zip", p])))
+            .chain([
+                parse_args(&args(&["--compress=7z", "c"])),
+                parse_args(&args(&["--extract=smart", "x.zip"])),
+                parse_args(&args(&["--extract=smart", "x.zip"])),
+                parse_args(&args(&["--compress=ask", "d"])),
+                parse_args(&args(&["--compress=ask", "e"])),
+                parse_args(&args(&["--extract=ask", "y.zip"])),
+            ])
+            .collect();
+        let (quick, ask_extract, ask_compress) = merge_batch(batch);
+        assert_eq!(
+            quick,
+            vec![
+                QuickTask::Compress { format: "zip".into(), sources: vec!["a".into(), "b".into()] },
+                QuickTask::Compress { format: "7z".into(), sources: vec!["c".into()] },
+                QuickTask::Extract { mode: "smart".into(), path: "x.zip".into() },
+            ]
+        );
+        assert_eq!(ask_extract, vec![PathBuf::from("y.zip")]);
+        assert_eq!(ask_compress, vec![PathBuf::from("d"), PathBuf::from("e")]);
+    }
+
+    #[test]
+    fn parses_deep_links() {
+        use base64::Engine;
+        let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("C:\\数据\\a.zip");
+        let link = format!("origami://extract?mode=folder&p={p}");
+        assert_eq!(
+            parse_deep_link(&link),
+            Some((true, "folder".to_string(), vec![PathBuf::from("C:\\数据\\a.zip")]))
+        );
+        assert_eq!(
+            parse_args(&args(&[&format!("origami://create?format=zip&p={p}")])),
+            Launch::Quick(vec![QuickTask::Compress { format: "zip".into(), sources: vec!["C:\\数据\\a.zip".into()] }])
+        );
+        assert_eq!(parse_deep_link("origami://other?p=x"), None);
     }
 }
