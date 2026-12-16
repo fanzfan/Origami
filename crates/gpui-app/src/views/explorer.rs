@@ -473,6 +473,8 @@ impl FileExplorer {
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
             .bg(p.bg_elev.blend(p.accent_soft.opacity(0.12)))
+            // 卡片的顶部圆角（见归档视图表头的说明）。
+            .rounded_t(px(13.))
             .border_b_1()
             .border_color(theme.border)
             // 名称列标题与行里的文件名对齐（图标 18px + 间距 8px）。

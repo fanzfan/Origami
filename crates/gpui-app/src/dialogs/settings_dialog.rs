@@ -45,6 +45,9 @@ struct SettingsView {
     scale: Entity<SliderState>,
     opacity: Entity<SliderState>,
     level: Entity<SliderState>,
+    /// 对话框打开时先把焦点放在这里：组件库默认聚焦第一个控件（语言下拉框），
+    /// 它会带着焦点高亮出现，看着像被盖了一层。
+    focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -116,7 +119,7 @@ impl SettingsView {
             // 设置可能在别处改（主窗口 Ctrl+加减号缩放），这里跟着重绘。
             cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
         ];
-        Self { language, font, material, scale, opacity, level, _subs: subs }
+        Self { language, font, material, scale, opacity, level, focus: cx.focus_handle(), _subs: subs }
     }
 
     /// 让滑块位置跟上设置值（按钮、快捷键改了缩放时）。
@@ -349,6 +352,7 @@ impl Render for SettingsView {
 
         let max_body = (window.viewport_size().height - px(200.)).max(px(200.));
         v_flex()
+            .track_focus(&self.focus)
             .gap_3()
             .child(
                 h_flex()
@@ -370,7 +374,15 @@ impl Render for SettingsView {
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| SettingsView::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(520.)).child(view.clone()));
+    let first = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        // 自己先占住焦点，组件库就不会再把焦点挪到第一个控件上。
+        if first.replace(false) {
+            let focus = view.read(cx).focus.clone();
+            focus.focus(window, cx);
+        }
+        crate::style::dialog_frame(dialog, cx).w(px(520.)).child(view.clone())
+    });
 }
 
 #[cfg(test)]

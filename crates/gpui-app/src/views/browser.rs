@@ -549,9 +549,10 @@ impl ArchiveBrowser {
                     }),
             )
             .child(
-                div().w(px(210.)).child(
+                div().w(px(260.)).child(
                     Input::new(&self.search_input)
-                        .small()
+                        .h(crate::style::CONTROL_HEIGHT)
+                        .rounded(crate::style::CONTROL_RADIUS)
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).small()),
                 ),
@@ -592,8 +593,10 @@ impl ArchiveBrowser {
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
-            // 表头：`color-mix(bg-elev 88%, accent-soft 12%)`。
+            // 表头：`color-mix(bg-elev 88%, accent-soft 12%)`。GPUI 的 overflow_hidden 只按矩形裁剪，
+            // 不按圆角裁，表头底色得自己带上和卡片一致的顶部圆角（卡片 14px 减去 1px 描边）。
             .bg(p.bg_elev.blend(p.accent_soft.opacity(0.12)))
+            .rounded_t(px(13.))
             .border_b_1()
             .border_color(theme.border)
             .child(cell("col-name", tr("gpui.browser.col.name"), Some(SortKey::Name)).flex_1().min_w_0().pl(px(26.)))

@@ -21,14 +21,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::style::{BrandButton, ControlShape};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| PasswordManager::new(window, cx));
     view.update(cx, |v, cx| v.authenticate(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("passwords.title")).w(px(620.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("passwords.title")).w(px(720.)).child(view.clone()));
 }
 
 /// 明文 / 掩码用的等宽字体（同 Tauri 版 `<code>`）。
@@ -399,9 +399,9 @@ impl PasswordManager {
         h_flex()
             .id(("pw-row", ix))
             .gap_2()
-            .px_2()
-            .py_1()
-            .rounded(theme.radius)
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(9.))
             .border_1()
             .border_color(theme.border)
             .bg(theme.background)
@@ -441,7 +441,7 @@ impl PasswordManager {
             .child(
                 Button::new(("pw-up", ix))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ChevronUp)
                     .tooltip(tr("gpui.passwords.moveUp"))
                     .disabled(ix == 0)
@@ -450,7 +450,7 @@ impl PasswordManager {
             .child(
                 Button::new(("pw-down", ix))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ChevronDown)
                     .tooltip(tr("gpui.passwords.moveDown"))
                     .disabled(ix >= last)
@@ -459,7 +459,7 @@ impl PasswordManager {
             .child(
                 Button::new(("pw-del", ix))
                     .danger()
-                    .xsmall()
+                    .small()
                     .label(tr("passwords.remove"))
                     .on_click(cx.listener(move |this, _, window, cx| this.remove(id_del.clone(), window, cx))),
             )
@@ -476,11 +476,11 @@ impl PasswordManager {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.new_pw).small()))
-                    .child(div().flex_1().child(Input::new(&self.new_label).small()))
+                    .child(div().flex_1().child(Input::new(&self.new_pw)))
+                    .child(div().flex_1().child(Input::new(&self.new_label)))
                     .child(
                         Button::new("pw-add")
-                            .small()
+                            .control()
                             .label(tr("passwords.add"))
                             .disabled(!has_new)
                             .on_click(cx.listener(|this, _, window, cx| this.add_password(window, cx))),
@@ -497,14 +497,14 @@ impl PasswordManager {
                     )
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(muted).child(tr("passwords.io.separator")))
-                    .child(div().w(px(90.)).child(Input::new(&self.sep).small())),
+                    .child(div().w(px(96.)).child(Input::new(&self.sep))),
             )
             .child(div().text_xs().text_color(muted).child(tr("passwords.io.hint")))
             .child(
                 v_flex()
                     .id("pw-list")
                     .gap_1()
-                    .max_h(px(300.))
+                    .max_h(px(340.))
                     .overflow_y_scroll()
                     .when(rows.is_empty(), |d| d.child(div().py_3().text_sm().text_color(muted).child(tr("passwords.empty"))))
                     .children(rows),
@@ -515,12 +515,14 @@ impl PasswordManager {
                     .pt_1()
                     .child(
                         Button::new("pw-import")
+                            .control()
                             .label(tr("passwords.io.import"))
                             .disabled(self.io_busy)
                             .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
                     )
                     .child(
                         Button::new("pw-export")
+                            .control()
                             .label(tr("passwords.io.export"))
                             .disabled(self.io_busy || self.list.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
@@ -529,6 +531,7 @@ impl PasswordManager {
                     .child(
                         Button::new("pw-done")
                             .primary()
+                            .control()
                             .label(tr("common.done"))
                             .brand_compact(true, cx)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
