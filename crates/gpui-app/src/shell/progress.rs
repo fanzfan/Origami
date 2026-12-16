@@ -54,7 +54,7 @@ impl TaskCard {
 /// 进度条：总量已知时按比例填充渐变，否则一段 30% 的滑块来回移动。
 pub fn progress_bar(id: impl Into<ElementId>, fraction: Option<f32>, cx: &App) -> AnyElement {
     let p = palette(cx);
-    let fill = linear_gradient(90., linear_color_stop(p.accent, 0.), linear_color_stop(p.accent_alt, 1.));
+    let fill = crate::style::accent_background(&p);
     let track = div().relative().h(px(7.)).w_full().rounded_full().bg(p.bg_active).overflow_hidden();
     match fraction {
         Some(f) => track
@@ -106,6 +106,7 @@ pub fn render_task_card(card: TaskCard, cx: &App) -> Div {
         .border_1()
         .border_color(icon_border)
         .bg(icon_bg)
+        .when(card.tone == Tone::Running, |d| d.bg(crate::style::tile_background(&p)).shadow(crate::style::tile_shadow(&p)))
         .text_color(tone_color)
         .child(Icon::new(card.icon).with_size(px(20.)));
     let head = h_flex()
@@ -166,7 +167,7 @@ pub fn render_task_card(card: TaskCard, cx: &App) -> Div {
         .border_color(p.border.blend(p.accent.opacity(0.3)))
         .bg(p.bg_elev)
         .text_color(p.text)
-        .shadow_lg()
+        .shadow(crate::style::overlay_shadow(&p))
         .child(head)
         .child(progress_bar(ElementId::Name(card.id), fraction, cx))
         .child(h_flex().gap(px(10.)).min_h(px(28.)).child(detail).children(card.button))

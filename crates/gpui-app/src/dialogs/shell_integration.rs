@@ -10,12 +10,13 @@ use crate::toast;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, WindowExt};
 use gpui_kit::*;
+use crate::style::BrandButton;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| ShellIntegration { installed: None, busy: false });
     view.update(cx, |v, cx| v.check(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog.title(tr_with("gpui.shell.title", &[("where", where_name())])).w(px(540.)).child(view.clone())
+    window.open_dialog(cx, move |dialog, _, cx| {
+        crate::style::dialog_frame(dialog, cx).title(tr_with("gpui.shell.title", &[("where", where_name())])).w(px(540.)).child(view.clone())
     });
 }
 
@@ -112,6 +113,7 @@ impl Render for ShellIntegration {
                 .label(tr("gpui.shell.install"))
                 .loading(self.busy)
                 .disabled(self.busy || self.installed.is_none() || !supported)
+                .brand_compact(!(self.busy || self.installed.is_none() || !supported), cx)
                 .on_click(cx.listener(|this, _, window, cx| this.set_installed(true, window, cx)))
         };
         v_flex()

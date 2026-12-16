@@ -12,6 +12,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{v_flex, Disableable, IconName, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::style::BrandButton;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -82,6 +83,7 @@ impl Render for PasswordPrompt {
                             .primary()
                             .label(tr("passwords.prompt.confirm"))
                             .disabled(empty)
+                            .brand_compact(!empty, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     ),
             )
@@ -130,7 +132,7 @@ pub fn open_with(
         }
         let on_result = on_result.clone();
         let done = done.clone();
-        dialog
+        crate::style::dialog_frame(dialog, cx)
             .w(px(420.))
             .overlay_closable(false)
             .on_cancel(move |_, window, cx| {

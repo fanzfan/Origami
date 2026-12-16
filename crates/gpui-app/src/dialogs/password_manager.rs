@@ -21,13 +21,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::style::BrandButton;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| PasswordManager::new(window, cx));
     view.update(cx, |v, cx| v.authenticate(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| dialog.title(tr("passwords.title")).w(px(620.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("passwords.title")).w(px(620.)).child(view.clone()));
 }
 
 /// 明文 / 掩码用的等宽字体（同 Tauri 版 `<code>`）。
@@ -376,6 +377,7 @@ impl PasswordManager {
                             Button::new("pw-retry")
                                 .primary()
                                 .label(tr("passwords.auth.retry"))
+                                .brand_compact(true, cx)
                                 .on_click(cx.listener(|this, _, window, cx| this.authenticate(window, cx))),
                         )
                     }),
@@ -528,6 +530,7 @@ impl PasswordManager {
                         Button::new("pw-done")
                             .primary()
                             .label(tr("common.done"))
+                            .brand_compact(true, cx)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )

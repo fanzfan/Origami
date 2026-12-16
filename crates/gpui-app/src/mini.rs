@@ -285,8 +285,11 @@ impl Render for MiniWindow {
         div()
             .id("mini-root")
             .size_full()
-            .p(px(12.))
-            .bg(p.bg)
+            .relative()
+            .overflow_hidden()
+            // 同 Tauri 版 Windows 小窗：卡片铺满整窗（不留边、不描边、不投影），底色 bg-elev，
+            // 右上角一抹强调色光晕。
+            .bg(p.bg_elev)
             .text_color(p.text)
             .on_mouse_down(
                 MouseButton::Left,
@@ -299,6 +302,15 @@ impl Render for MiniWindow {
                     window.start_window_move();
                 }
             }))
-            .child(render_task_card(card, cx).size_full().justify_center())
+            .child(crate::style::corner_glow(&p))
+            .child(
+                render_task_card(card, cx)
+                    .size_full()
+                    .justify_center()
+                    .rounded(px(0.))
+                    .border_0()
+                    .bg(p.bg_elev.opacity(0.))
+                    .shadow(Vec::new()),
+            )
     }
 }

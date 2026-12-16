@@ -13,6 +13,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{v_flex, ActiveTheme, Disableable, IconName, WindowExt};
 use gpui_kit::*;
+use crate::style::BrandButton;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -177,6 +178,7 @@ impl Render for ExtractForm {
                             .primary()
                             .label(tr("extractDialog.start"))
                             .disabled(!can_start)
+                            .brand_compact(can_start, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                     ),
             )
@@ -202,7 +204,7 @@ pub fn open(
             ExtractFormEvent::Cancel => window.close_dialog(cx),
         })
         .detach();
-    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(520.)).child(form.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(520.)).child(form.clone()));
 }
 
 #[cfg(test)]

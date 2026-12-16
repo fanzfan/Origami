@@ -80,7 +80,9 @@ impl ArchiveBrowser {
             .gap(px(2.))
             .text_sm()
             .text_color(theme.muted_foreground)
-            .bg(theme.secondary)
+            // `.breadcrumb`：bg-elev 90%、轻投影。
+            .bg(crate::theme::palette(cx).bg_elev.opacity(0.9))
+            .shadow(crate::style::soft_shadow(&crate::theme::palette(cx)))
             .border_1()
             .border_color(theme.border)
             .rounded(px(11.));

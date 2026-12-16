@@ -25,6 +25,8 @@ mod tree;
 
 use crate::i18n::{tr, tr_count, tr_with};
 use crate::model::{AppAction, LoadedArchive};
+use crate::style::{surface_shadow, BrandButton, ControlShape};
+use crate::theme::palette;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
@@ -40,7 +42,7 @@ use tree::{Row, SortKey};
 pub use tree::fmt_size;
 
 /// 行高（Tauri 版 36px，原生界面略紧凑）。
-const ROW_H: f32 = 34.;
+const ROW_H: f32 = 36.;
 const COL_SIZE: f32 = 90.;
 const COL_PACKED: f32 = 90.;
 const COL_RATIO: f32 = 64.;
@@ -474,6 +476,8 @@ impl ArchiveBrowser {
                 Button::new("extract-all")
                     .primary()
                     .small()
+                    .control()
+                    .brand(true, cx)
                     .icon(UiIcon::Extract.icon())
                     .label(tr("gpui.browser.extractAll"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::Extract(Vec::new())))),
@@ -481,6 +485,7 @@ impl ArchiveBrowser {
             .child(
                 Button::new("extract-selected")
                     .small()
+                    .control()
                     .icon(UiIcon::Extract.icon())
                     .label(with_count("gpui.browser.extractSelected"))
                     .disabled(n == 0)
@@ -489,6 +494,7 @@ impl ArchiveBrowser {
             .child(
                 Button::new("verify")
                     .small()
+                    .control()
                     .icon(UiIcon::Verify.icon())
                     .label(tr("gpui.browser.verify"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::Test))),
@@ -497,6 +503,7 @@ impl ArchiveBrowser {
                 bar.child(
                     Button::new("add")
                         .small()
+                        .control()
                         .icon(UiIcon::Add.icon())
                         .label(tr("gpui.browser.add"))
                         .tooltip(tr("gpui.browser.addTitle"))
@@ -505,6 +512,7 @@ impl ArchiveBrowser {
                 .child(
                     Button::new("delete")
                         .small()
+                        .control()
                         .danger()
                         .icon(UiIcon::Delete.icon())
                         .label(with_count("gpui.browser.delete"))
@@ -517,6 +525,7 @@ impl ArchiveBrowser {
             .child(
                 Button::new("encoding")
                     .small()
+                    .control()
                     .outline()
                     .label(enc_label)
                     .dropdown_caret(true)
@@ -574,15 +583,17 @@ impl ArchiveBrowser {
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.click_sort(k, cx)))
                 })
         };
+        let p = palette(cx);
         h_flex()
             .flex_none()
-            .h(px(32.))
+            .h(px(34.))
             .px_3()
             .gap_3()
-            .text_xs()
+            .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
-            .bg(theme.list_head)
+            // 表头：`color-mix(bg-elev 88%, accent-soft 12%)`。
+            .bg(p.bg_elev.blend(p.accent_soft.opacity(0.12)))
             .border_b_1()
             .border_color(theme.border)
             .child(cell("col-name", tr("gpui.browser.col.name"), Some(SortKey::Name)).flex_1().min_w_0().pl(px(26.)))
@@ -621,7 +632,8 @@ impl ArchiveBrowser {
         let theme = cx.theme();
         let selected = self.selected.contains(&row.path);
         let muted = theme.muted_foreground;
-        let accent = theme.primary;
+        let p = palette(cx);
+        let accent = p.accent_text;
         let size = if row.is_dir && row.size == 0 { "—".to_string() } else { tree::fmt_size(row.size) };
         let packed = if row.compressed > 0 { tree::fmt_size(row.compressed) } else { "—".to_string() };
         let ratio = tree::ratio_of(row.size, row.compressed).map_or("—".to_string(), |r| format!("{r}%"));
@@ -640,8 +652,8 @@ impl ArchiveBrowser {
             .border_color(theme.border.opacity(0.45))
             // 选中：淡强调色底 + 左侧 3px 强调色竖条（同 Tauri 版的 inset box-shadow）。
             .when(selected, |d| {
-                d.bg(accent.opacity(0.11))
-                    .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(accent))
+                d.bg(p.accent.opacity(0.11))
+                    .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(p.accent))
             })
             .when(!selected, |d| d.hover(|s| s.bg(theme.list_hover)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.click_row(ix, ev, window, cx)))
@@ -725,7 +737,9 @@ impl ArchiveBrowser {
             .rounded(px(14.))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            // 列表卡片：`.filelist` 的 bg-elev 96% 与 `--surface-shadow`。
+            .bg(palette(cx).bg_elev.opacity(0.96))
+            .shadow(surface_shadow(&palette(cx)))
             .overflow_hidden()
             .child(self.render_header(cx))
             .child(body)
@@ -794,7 +808,7 @@ impl ArchiveBrowser {
             .px_4()
             .pt(px(3.))
             .pb(px(10.))
-            .text_xs()
+            .text_size(px(12.))
             .text_color(theme.muted_foreground)
             .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(left))
             .child(div().flex_1())

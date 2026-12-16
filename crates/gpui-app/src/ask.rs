@@ -17,7 +17,6 @@ use crate::i18n::{explain_error, tr, tr_with};
 use crate::jobs::{self, human_size, Job, JobError, JobKind};
 use crate::settings::AppSettings;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, Sizable};
 use gpui_kit::*;
 use std::collections::VecDeque;
@@ -414,16 +413,23 @@ impl AskWindow {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(cx.theme().primary)
+                                    .text_color(crate::theme::palette(cx).accent_text)
                                     .child(tr("task.execute")),
                             )
                             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title)),
                     )
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child(percent_text)),
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if running.error.is_some() { danger } else { crate::theme::palette(cx).accent_text })
+                            .child(percent_text),
+                    ),
             )
-            .child(ProgressBar::new("ask-progress").value(pct.unwrap_or(0.)))
+            // 与主窗口、小窗同一种渐变进度条；总量未知时为来回滑动的不定进度。
+            .child(crate::shell::progress::progress_bar("ask-progress", if running.error.is_some() { Some(1.0) } else { pct.map(|v| v / 100.) }, cx))
             .child(div().flex_1())
             .child(
                 h_flex()
@@ -438,13 +444,15 @@ impl AskWindow {
 impl Render for AskWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // 同 Tauri 版 Windows 的 ask 窗口：卡片铺满整窗，底色 bg-elev，不再套一层边框。
         let root = div()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .bg(theme.background)
+            .bg(crate::theme::palette(cx).bg_elev)
             .text_color(theme.foreground)
-            .p_4();
+            .px(px(20.))
+            .py(px(18.));
         match &self.stage {
             Stage::Empty => root,
             Stage::Extract(form) => root.child(form.clone()),

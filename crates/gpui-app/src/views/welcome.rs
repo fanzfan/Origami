@@ -7,6 +7,7 @@ use crate::i18n::tr;
 use crate::model::AppAction;
 use crate::settings::AppSettings;
 use crate::shell::assets::LOGO;
+use crate::style::{surface_shadow, tinted_border, BrandButton, ControlShape};
 use crate::theme::palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -52,6 +53,8 @@ impl Welcome {
                     .icon(Icon::new(IconName::Archive))
                     .label(tr("welcome.openArchive"))
                     .disabled(loading)
+                    .control()
+                    .brand(!loading, cx)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::PickArchive))),
             )
             .child(
@@ -60,6 +63,7 @@ impl Welcome {
                     .icon(Icon::new(IconName::FolderOpen))
                     .label(tr("welcome.browseFiles"))
                     .disabled(loading)
+                    .control()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::BrowseFs(None)))),
             )
             .child(
@@ -68,6 +72,7 @@ impl Welcome {
                     .icon(Icon::new(IconName::FileArchive))
                     .label(tr("welcome.compressFiles"))
                     .disabled(loading)
+                    .control()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::PickCompressFiles))),
             )
             .child(
@@ -76,6 +81,7 @@ impl Welcome {
                     .icon(Icon::new(IconName::FolderArchive))
                     .label(tr("welcome.compressFolder"))
                     .disabled(loading)
+                    .control()
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(AppAction::PickCompressFolder))),
             );
 
@@ -89,7 +95,11 @@ impl Welcome {
             .rounded(px(13.))
             .border_1()
             .border_dashed()
-            .when(over, |d| d.border_color(p.accent).bg(p.accent_soft))
+            .when(over, |d| {
+                d.border_color(p.accent)
+                    .bg(p.accent_soft)
+                    .shadow(vec![BoxShadow::new(px(0.), px(0.), p.accent.opacity(0.10)).spread_radius(px(4.))])
+            })
             .when(!over, |d| {
                 d.border_color(p.border.blend(p.accent.opacity(0.38))).bg(p.accent_soft.opacity(0.48))
             })
@@ -109,9 +119,9 @@ impl Welcome {
             .gap(px(20.))
             .rounded(px(18.))
             .border_1()
-            .border_color(p.border.blend(p.accent.opacity(0.22)))
+            .border_color(tinted_border(&p, 0.22))
             .bg(p.bg_elev.opacity(0.94))
-            .shadow_md()
+            .shadow(surface_shadow(&p))
             .child(brand)
             .child(dropzone)
     }

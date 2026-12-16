@@ -18,6 +18,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{v_flex, ActiveTheme, WindowExt};
 use gpui_kit::*;
+use crate::style::BrandButton;
 use origami_core::preview::Preview;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -223,8 +224,8 @@ pub fn open_preview(
         })
         .detach();
 
-    window.open_dialog(cx, move |dialog, _, _| {
-        dialog
+    window.open_dialog(cx, move |dialog, _, cx| {
+        crate::style::dialog_frame(dialog, cx)
             .title(title.clone())
             .w(px(820.))
             .child(view.clone())
@@ -233,6 +234,7 @@ pub fn open_preview(
                     Button::new("preview-close")
                         .primary()
                         .label(tr("common.close"))
+                        .brand(true, cx)
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             )

@@ -15,6 +15,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::style::BrandButton;
 
 /// 语言选项的显示名：跟随系统用文案，其余用各语言自称（同 Tauri 版 LANGUAGE_OPTIONS.nativeName）。
 fn language_opt(value: &str) -> Opt {
@@ -165,50 +166,80 @@ impl Render for SettingsView {
         let s = AppSettings::get(cx).clone();
         self.sync_sliders(&s, window, cx);
         let theme = cx.theme();
-        let (primary, border, muted) = (theme.primary, theme.border, theme.muted_foreground);
+        let (border, muted) = (theme.border, theme.muted_foreground);
 
-        // ---- 外观模式：分段按钮 ----
-        let mode = h_flex().gap_1().children(st::MODES.iter().map(|key| {
-            let on = s.mode == *key;
-            let b = Button::new(SharedString::from(format!("mode-{key}")))
-                .small()
-                .flex_1()
-                .label(tr(&format!("settings.mode.{key}")));
-            let b = if on { b.primary() } else { b.outline() };
-            let key = key.to_string();
-            b.on_click(move |_, _, cx| {
-                let key = key.clone();
-                AppSettings::update(cx, |s| s.mode = key);
-            })
-        }));
+        // ---- 外观模式：分段按钮（`.seg`：一体的描边框，选中项 accent-soft 底、accent-text 字）----
+        let pal = crate::theme::palette(cx);
+        let modes = st::MODES.len();
+        let mode = h_flex()
+            .h(px(34.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(border)
+            .bg(pal.bg_elev)
+            .overflow_hidden()
+            .children(st::MODES.iter().enumerate().map(|(i, key)| {
+                let on = s.mode == *key;
+                let key = key.to_string();
+                div()
+                    .id(SharedString::from(format!("mode-{key}")))
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(i + 1 < modes, |d| d.border_r_1().border_color(border))
+                    .map(|d| {
+                        if on {
+                            d.bg(pal.accent_soft).text_color(pal.accent_text).font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            d.text_color(muted).hover(|d| d.bg(pal.bg_hover))
+                        }
+                    })
+                    .child(tr(&format!("settings.mode.{key}")))
+                    .on_click(move |_, _, cx| {
+                        let key = key.clone();
+                        AppSettings::update(cx, |s| s.mode = key);
+                    })
+            }));
 
-        // ---- 主题色块 ----
+        // ---- 主题色块（`.theme-swatch`：选中项强调色描边 + accent-soft 底）----
         let themes = div().grid().grid_cols(3).gap_2().children(st::THEMES.iter().map(|(key, a, b)| {
             let on = s.theme == *key;
             let k = key.to_string();
             h_flex()
                 .id(SharedString::from(format!("theme-{key}")))
                 .gap_2()
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(10.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(9.))
                 .border_1()
-                .border_color(if on { primary } else { border })
-                .when(on, |d| d.bg(primary.opacity(0.08)))
+                .border_color(if on { pal.accent } else { border })
+                .map(|d| {
+                    if on {
+                        d.bg(pal.accent_soft).text_color(pal.accent_text).font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        d.bg(pal.bg).hover(|d| d.bg(pal.bg_hover))
+                    }
+                })
                 .cursor_pointer()
-                .hover(|d| d.border_color(primary.opacity(0.6)))
                 .on_click(move |_, _, cx| {
                     let k = k.clone();
                     AppSettings::update(cx, |s| s.theme = k);
                 })
                 .child(
                     div()
-                        .size(px(14.))
+                        .size(px(16.))
                         .flex_none()
                         .rounded_full()
+                        .border_2()
+                        .border_color(pal.bg_elev.opacity(0.84))
+                        .shadow(vec![BoxShadow::new(px(0.), px(0.), pal.text.opacity(0.16)).spread_radius(px(1.))])
                         .bg(linear_gradient(135., linear_color_stop(rgb(*a), 0.), linear_color_stop(rgb(*b), 1.))),
                 )
-                .child(div().text_xs().child(tr(&format!("settings.theme.{key}"))))
+                .child(div().text_size(px(12.)).child(tr(&format!("settings.theme.{key}"))))
         }));
 
         // ---- 缩放 ----
@@ -330,6 +361,7 @@ impl Render for SettingsView {
                     Button::new("settings-done")
                         .primary()
                         .label(tr("common.done"))
+                        .brand_compact(true, cx)
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             )
@@ -338,7 +370,7 @@ impl Render for SettingsView {
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| SettingsView::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(520.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(520.)).child(view.clone()));
 }
 
 #[cfg(test)]

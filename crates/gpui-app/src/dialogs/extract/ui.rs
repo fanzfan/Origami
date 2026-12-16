@@ -3,6 +3,8 @@
 //! `.modal-heading`、`.task-note`。
 
 use crate::i18n::{tr, tr_count};
+use crate::style::{tile_background, tile_border, tile_shadow, tinted_border};
+use crate::theme::palette;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::SelectState;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, IndexPath};
@@ -66,56 +68,58 @@ pub fn select_state(items: Vec<Opt>, selected: &str, window: &mut Window, cx: &m
 pub fn field(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> Div {
     v_flex()
         .gap_1p5()
-        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(cx.theme().muted_foreground).child(label.into()))
+        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(cx.theme().muted_foreground).child(label.into()))
         .child(control)
 }
 
 /// 说明文字（`.hint`）。
 pub fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
-    div().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
+    div().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(text.into())
 }
 
 /// 设置里的分组标题（`.settings-section`）。
 pub fn section(text: impl Into<SharedString>, cx: &App) -> Div {
+    // `.settings-section`：12px、次要文字色、600 字重。
     div()
         .pt_2()
-        .pb_1()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(cx.theme().primary)
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
         .child(text.into())
 }
 
 /// 强调色的提示条（`.task-note`）；`error` 为真时用危险色。
 pub fn note(text: impl Into<SharedString>, error: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    let color = if error { theme.danger } else { theme.primary };
+    // `.task-note`：accent-soft 底、accent-text 字；错误时换危险色。
+    let p = palette(cx);
+    let (bg, fg) = if error { (p.danger.opacity(0.1), p.danger) } else { (p.accent_soft, p.accent_text) };
     div()
-        .px_3()
-        .py_2()
+        .px(px(11.))
+        .py(px(9.))
         .rounded(px(10.))
-        .bg(color.opacity(0.1))
-        .text_color(color)
-        .text_xs()
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(11.5))
+        .line_height(relative(1.45))
         .child(text.into())
 }
 
 /// 圆角方块里的图标（`.modal-icon` / `.task-source-icon`）。
 pub fn icon_badge(icon: impl Into<Icon>, size: Pixels, cx: &App) -> Div {
-    let theme = cx.theme();
+    // `.modal-icon`：柔和强调色渐变底、强调色调描边、淡强调色投影。
+    let p = palette(cx);
     div()
         .size(size)
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(size * 0.3)
-        .bg(theme.primary.opacity(0.12))
+        .rounded(size * 0.29)
+        .bg(tile_background(&p))
         .border_1()
-        .border_color(theme.primary.opacity(0.3))
-        .text_color(theme.primary)
+        .border_color(tile_border(&p))
+        .shadow(tile_shadow(&p))
+        .text_color(p.accent_text)
         .child(icon.into())
 }
 
@@ -128,8 +132,9 @@ pub fn header(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let p = palette(cx);
     h_flex()
-        .items_start()
+        .items_center()
         .gap_3()
         // 右侧给对话框自带的关闭按钮留位置。
         .pr_8()
@@ -139,10 +144,13 @@ pub fn header(
                 .min_w_0()
                 .gap_0p5()
                 .children(eyebrow.map(|e| {
-                    div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(theme.primary).child(e)
+                    div().text_size(px(10.5)).font_weight(FontWeight::BOLD).text_color(p.accent_text).child(e)
                 }))
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title.into()))
-                .children(description.map(|d| div().text_xs().text_color(theme.muted_foreground).child(d))),
+                // `.modal-heading h2`：17px、680 字重。
+                .child(div().text_size(px(17.)).font_weight(FontWeight(680.)).text_color(p.text).child(title.into()))
+                .children(description.map(|d| {
+                    div().mt(px(2.)).text_size(px(12.)).line_height(relative(1.45)).text_color(theme.muted_foreground).child(d)
+                })),
         )
 }
 
@@ -155,21 +163,36 @@ pub fn source_card(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let p = palette(cx);
+    // `.task-source`：accent-soft 42% 混入卡片底色、强调色调描边。
     h_flex()
-        .gap_3()
+        .gap(px(11.))
         .min_w_0()
-        .px_3()
-        .py_2p5()
+        .px(px(12.))
+        .py(px(10.))
         .rounded(px(12.))
         .border_1()
-        .border_color(theme.primary.opacity(0.28))
-        .bg(theme.primary.opacity(0.06))
-        .child(icon_badge(icon, px(32.), cx))
+        .border_color(tinted_border(&p, 0.28))
+        .bg(p.bg_elev.blend(p.accent_soft.opacity(0.42)))
+        .child(
+            div()
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.))
+                .bg(p.bg_elev.opacity(0.76))
+                .border_1()
+                .border_color(p.border.opacity(0.72))
+                .text_color(p.accent_text)
+                .child(icon.into()),
+        )
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(theme.primary).child(label.into()))
+                .child(div().text_size(px(10.5)).font_weight(FontWeight::BOLD).text_color(p.accent_text).child(label.into()))
                 .child(
                     div()
                         .text_sm()
@@ -193,7 +216,15 @@ pub fn source_card(
 
 /// 对话框底部按钮行（`.modal footer`）。
 pub fn footer(cx: &App) -> Div {
-    h_flex().pt_3().gap_2().justify_end().border_t_1().border_color(cx.theme().border)
+    // 底部和右侧各留几像素，给主按钮的投影位置（对话框内容区会裁掉越界部分）。
+    h_flex()
+        .pt(px(14.))
+        .pb(px(6.))
+        .pr(px(4.))
+        .gap(px(10.))
+        .justify_end()
+        .border_t_1()
+        .border_color(cx.theme().border.opacity(0.82))
 }
 
 /// 文件 / 目录名（取不到时返回整个路径）。

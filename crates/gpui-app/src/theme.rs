@@ -172,15 +172,18 @@ pub fn apply_theme(s: &Settings, cx: &mut App) {
         apply_palette(&mut t.colors, &p);
         t.font_family = font;
         t.font_size = px(BASE_REM * scale);
-        t.radius = px(8.);
-        t.radius_lg = px(14.);
+        // Tauri 版按钮、输入框 10px 圆角，对话框 16px。
+        t.radius = crate::style::CONTROL_RADIUS;
+        t.radius_lg = px(16.);
     });
 }
 
 fn apply_palette(t: &mut ThemeColor, p: &Palette) {
     let white = c(0xffffff);
     let primary = p.primary_start.mix_oklab(p.primary_end, 0.5);
-    let primary_hover = primary.mix_oklab(white, 0.9);
+    // 主按钮常态是渐变（style::BrandButton），悬停时组件库换成纯色；取渐变中间色略提亮，
+    // 对应 Tauri 的 `filter: brightness(1.04)`。
+    let primary_hover = primary.mix_oklab(white, 0.94);
     let primary_active = primary.mix_oklab(p.text, 0.88);
 
     t.background = p.bg;
@@ -223,6 +226,8 @@ fn apply_palette(t: &mut ThemeColor, p: &Palette) {
     t.danger = p.danger;
     t.success = p.ok;
 
+    // 对话框遮罩：`.overlay` 的 `color-mix(#101425 42%, transparent)`。
+    t.overlay = c(0x101425).opacity(0.42);
     t.popover = p.bg_elev;
     t.popover_foreground = p.text;
     t.title_bar = p.bg;

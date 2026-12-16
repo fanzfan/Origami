@@ -811,9 +811,11 @@ impl OrigamiWindow {
 
     fn render_title_bar(&self, title: String, alpha: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        // 标题栏本身透明：底色由根节点画（含右上角光晕），有材质时同样透出材质。
+        let _ = alpha;
         TitleBar::new()
-            // 有材质时透出窗口底色（已按材质着色），否则用不透明底色。
-            .bg(if alpha >= 1.0 { p.bg } else { p.bg.opacity(0.0) })
+            .h(crate::style::TITLE_BAR_HEIGHT)
+            .bg(p.bg.opacity(0.0))
             .border_color(p.border.opacity(0.5))
             .child(
                 h_flex()
@@ -822,13 +824,13 @@ impl OrigamiWindow {
                     .h_full()
                     .gap_2()
                     .pr_2()
-                    .child(img(LOGO).size(px(22.)).rounded(px(6.)).flex_none())
+                    .child(img(LOGO).size(px(25.)).rounded(px(7.)).flex_none())
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(rems(0.87))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(title),
@@ -928,7 +930,7 @@ impl OrigamiWindow {
                     .border_dashed()
                     .border_color(p.accent)
                     .bg(p.bg_elev)
-                    .shadow_lg()
+                    .shadow(crate::style::overlay_shadow(&p))
                     .text_color(p.accent_text)
                     .child(Icon::new(if adding { IconName::Plus } else { IconName::FolderArchive }).with_size(px(30.)))
                     .child(div().text_center().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(text)),
@@ -964,7 +966,7 @@ impl OrigamiWindow {
             .items_center()
             .justify_center()
             .p(px(24.))
-            .bg(black().opacity(0.32))
+            .bg(cx.theme().overlay)
             .occlude()
             .child(render_task_card(card, cx).w(px(480.)).max_w_full())
     }
@@ -1025,6 +1027,7 @@ impl Render for OrigamiWindow {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_drop(paths.paths().to_vec(), window, cx)
             }))
+            .child(crate::style::corner_glow(&p))
             .child(self.render_title_bar(title, alpha, cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
             .when(show_drop, |d| d.child(self.render_drop_overlay(cx)))

@@ -14,12 +14,13 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::style::BrandButton;
 use std::collections::HashMap;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| FileAssociations::new());
     view.update(cx, |v, cx| v.refresh(window, cx));
-    window.open_dialog(cx, move |dialog, _, _| dialog.title(tr("app.title.fileAssociations")).w(px(560.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("app.title.fileAssociations")).w(px(560.)).child(view.clone()));
 }
 
 pub struct FileAssociations {
@@ -172,6 +173,7 @@ impl Render for FileAssociations {
                     .label(tr("gpui.assoc.apply"))
                     .loading(self.busy)
                     .disabled(self.busy || !self.dirty() || !supported)
+                    .brand_compact(!(self.busy || !self.dirty() || !supported), cx)
                     .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
             );
         if !supported {

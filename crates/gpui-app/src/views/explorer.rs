@@ -28,11 +28,13 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::style::{soft_shadow, surface_shadow, BrandButton, ControlShape};
+use crate::theme::palette;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 
-const ROW_H: f32 = 28.;
+const ROW_H: f32 = 36.;
 const SIZE_W: f32 = 110.;
 const DATE_W: f32 = 160.;
 
@@ -331,11 +333,13 @@ impl FileExplorer {
             if count > 0 { tr_with("gpui.explorer.compressCount", &[("count", count.to_string())]) } else { tr("gpui.explorer.compress") };
         h_flex()
             .gap_2()
-            .px_3()
-            .py_2()
+            .px(px(14.))
+            .pt(px(9.))
+            .pb(px(10.))
             .child(
                 Button::new("fs-up")
                     .small()
+                    .control()
                     .icon(IconName::ArrowUp)
                     .label(tr("gpui.explorer.up"))
                     .tooltip(tr("gpui.explorer.upTooltip"))
@@ -346,6 +350,8 @@ impl FileExplorer {
                 Button::new("fs-compress")
                     .small()
                     .primary()
+                    .control()
+                    .brand(count > 0, cx)
                     .icon(IconName::FolderClosed)
                     .label(compress_label)
                     .tooltip(tr("gpui.explorer.compressTooltip"))
@@ -360,6 +366,8 @@ impl FileExplorer {
                 Button::new("fs-refresh")
                     .small()
                     .ghost()
+                    .size(crate::style::CONTROL_HEIGHT)
+                    .rounded(crate::style::CONTROL_RADIUS)
                     .icon(IconName::RefreshCw)
                     .tooltip(tr("gpui.explorer.refresh"))
                     .loading(self.loading)
@@ -369,17 +377,21 @@ impl FileExplorer {
 
     fn render_path_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let p = palette(cx);
+        // 与归档视图的面包屑同款（`.breadcrumb`）。
         let bar = h_flex()
             .id("fs-pathbar")
-            .mx_3()
-            .mb_2()
-            .h(px(30.))
-            .px_1()
-            .gap_0p5()
-            .rounded(theme.radius)
+            .flex_none()
+            .mx(px(14.))
+            .mb(px(10.))
+            .min_h(px(36.))
+            .px(px(10.))
+            .gap(px(2.))
+            .rounded(px(11.))
             .border_1()
             .border_color(theme.border)
-            .bg(theme.background)
+            .bg(p.bg_elev.opacity(0.9))
+            .shadow(soft_shadow(&p))
             .text_sm();
         if self.editing_path {
             return bar
@@ -398,7 +410,7 @@ impl FileExplorer {
         let mut row = bar;
         for (i, c) in crumbs.into_iter().enumerate() {
             if i > 0 {
-                row = row.child(div().text_color(muted).px_0p5().child("›"));
+                row = row.child(div().text_color(muted).opacity(0.6).px_0p5().child("›"));
             }
             let is_this_pc = c.path.is_empty() && i == 0;
             let label = if is_this_pc { tr("app.title.thisComputer") } else { c.label.clone() };
@@ -407,13 +419,13 @@ impl FileExplorer {
                 h_flex()
                     .id(("crumb", i))
                     .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(4.))
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(6.))
                     .flex_shrink_0()
                     .cursor_pointer()
                     .text_color(if i == last { fg } else { muted })
-                    .when(i == last, |d| d.font_weight(FontWeight::MEDIUM))
+                    .when(i == last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .hover(move |s| s.bg(hover))
                     .when(is_this_pc, |d| d.child(Icon::new(IconName::HardDrive).small()))
                     .child(label)
@@ -452,15 +464,19 @@ impl FileExplorer {
                 .child(format!("{label}{}", arrow(key)))
                 .on_click(cx.listener(move |this, _, _, cx| this.click_sort(key, cx)))
         };
+        let p = palette(cx);
         h_flex()
+            .flex_none()
             .px_3()
-            .h(px(28.))
-            .text_xs()
+            .h(px(34.))
+            .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.muted_foreground)
+            .bg(p.bg_elev.blend(p.accent_soft.opacity(0.12)))
             .border_b_1()
             .border_color(theme.border)
-            .child(cell("fs-h-name", SortKey::Name, tr("gpui.explorer.column.name")).flex_1().min_w_0())
+            // 名称列标题与行里的文件名对齐（图标 18px + 间距 8px）。
+            .child(cell("fs-h-name", SortKey::Name, tr("gpui.explorer.column.name")).flex_1().min_w_0().pl(px(26.)))
             .child(cell("fs-h-size", SortKey::Size, tr("gpui.explorer.column.size")).w(px(SIZE_W)).text_right().pr_4())
             .child(cell("fs-h-mtime", SortKey::Mtime, tr("gpui.explorer.column.modified")).w(px(DATE_W)))
     }
@@ -469,8 +485,9 @@ impl FileExplorer {
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let has_parent = self.listing.parent.is_some();
         let theme = cx.theme();
-        let (sel_bg, hover_bg, muted, accent) =
-            (theme.primary.opacity(0.14), theme.secondary_hover, theme.muted_foreground, theme.primary);
+        let p = palette(cx);
+        let (sel_bg, hover_bg, muted, accent) = (p.accent.opacity(0.11), p.bg_hover, theme.muted_foreground, p.accent_text);
+        let (row_border, sel_bar) = (theme.border.opacity(0.45), p.accent);
         let weak = cx.entity().downgrade();
         let mut out = Vec::with_capacity(range.len());
         for display_ix in range {
@@ -484,8 +501,10 @@ impl FileExplorer {
                         .px_3()
                         .gap_2()
                         .text_sm()
+                        .border_b_1()
+                        .border_color(row_border)
                         .hover(|s| s.bg(hover_bg))
-                        .child(Icon::new(IconName::ArrowUp).small().text_color(muted))
+                        .child(Icon::new(IconName::ArrowUp).size(px(18.)).text_color(muted))
                         .child("..")
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             if ev.click_count() >= 2 {
@@ -518,10 +537,16 @@ impl FileExplorer {
                     .id(("fs-row", ix))
                     .w_full()
                     .h(px(ROW_H))
+                    .relative()
                     .px_3()
                     .gap_2()
                     .text_sm()
-                    .when(selected, |d| d.bg(sel_bg))
+                    .border_b_1()
+                    .border_color(row_border)
+                    // 选中：淡强调色底 + 左侧 3px 强调色竖条（同归档视图）。
+                    .when(selected, |d| {
+                        d.bg(sel_bg).child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(sel_bar))
+                    })
                     .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -538,7 +563,7 @@ impl FileExplorer {
                             this.click_row(ix, ev.modifiers(), cx);
                         }
                     }))
-                    .child(icon.small())
+                    .child(icon.size(px(18.)).flex_none())
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(r.name.clone()))
                     .child(
                         div()
@@ -572,13 +597,13 @@ impl FileExplorer {
         };
         let right = if self.listing.path.is_empty() { tr("app.title.thisComputer") } else { self.listing.path.clone() };
         h_flex()
-            .px_3()
-            .h(px(28.))
-            .gap_3()
-            .text_xs()
+            .flex_none()
+            .px_4()
+            .pt(px(3.))
+            .pb(px(10.))
+            .gap_4()
+            .text_size(px(12.))
             .text_color(theme.muted_foreground)
-            .border_t_1()
-            .border_color(theme.border)
             .child(left)
             .child(div().flex_1())
             .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(right))
@@ -651,6 +676,8 @@ impl Render for FileExplorer {
             }
         });
         let muted = theme.muted_foreground;
+        let pal = palette(cx);
+        let card_border = theme.border;
         v_flex()
             .id("file-explorer")
             .key_context("FileExplorer")
@@ -660,19 +687,27 @@ impl Render for FileExplorer {
             .on_key_down(cx.listener(Self::on_key))
             .child(self.render_toolbar(cx))
             .child(self.render_path_bar(cx))
-            .child(self.render_header(cx))
             .child(
                 v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .mx(px(14.))
+                    .mb(px(10.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(card_border)
+                    .bg(pal.bg_elev.opacity(0.96))
+                    .shadow(surface_shadow(&pal))
+                    .overflow_hidden()
+                    .child(self.render_header(cx))
                     .child(
                         uniform_list("fs-rows", count, cx.processor(|this, range: Range<usize>, _window, cx| this.render_rows(range, cx)))
                             .track_scroll(&self.scroll)
                             .flex_1(),
                     )
                     .children(empty_text.map(|t| {
-                        div().absolute().top(px(ROW_H * 2.)).left_0().right_0().flex().justify_center().text_sm().text_color(muted).child(t)
+                        div().absolute().top(px(34. + ROW_H * 1.5)).left_0().right_0().flex().justify_center().text_sm().text_color(muted).child(t)
                     })),
             )
             .child(self.render_status(cx))

@@ -6,6 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, WindowExt};
 use gpui_kit::*;
+use crate::style::BrandButton;
 
 /// 属性表的 (标签, 值)。
 fn rows(e: &Row) -> Vec<(String, String)> {
@@ -52,7 +53,7 @@ pub(super) fn open(row: Row, window: &mut Window, cx: &mut App) {
                 .child(div().w(px(84.)).flex_none().whitespace_nowrap().text_color(muted).child(k.clone()))
                 .child(div().flex_1().min_w_0().child(v.clone()))
         }));
-        dialog
+        crate::style::dialog_frame(dialog, cx)
             .title(tr("gpui.properties.title"))
             .w(px(460.))
             .child(table)
@@ -61,6 +62,7 @@ pub(super) fn open(row: Row, window: &mut Window, cx: &mut App) {
                     Button::new("props-close")
                         .primary()
                         .label(tr("common.close"))
+                        .brand(true, cx)
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
             )

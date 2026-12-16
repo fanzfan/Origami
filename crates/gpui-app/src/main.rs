@@ -24,6 +24,7 @@ mod paths;
 mod platform;
 mod settings;
 mod shell;
+mod style;
 mod theme;
 mod toast;
 mod views;
@@ -144,6 +145,8 @@ pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1080.), px(720.)), cx);
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some("Origami".into());
+    // 红绿灯在加高后的标题栏里垂直居中（按钮高约 16px）。
+    titlebar.traffic_light_position = Some(point(px(14.), (style::TITLE_BAR_HEIGHT - px(16.)) / 2.));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(760.), px(480.))),
