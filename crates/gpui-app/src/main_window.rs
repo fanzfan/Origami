@@ -848,8 +848,10 @@ impl OrigamiWindow {
         } else {
             tr("app.title.settingsShortcutOther")
         };
+        // Button 渲染时会用自身尺寸覆盖图标尺寸（图标 = 按钮边长 × 0.75），直接给 Icon
+        // 设尺寸不生效；这里放大按钮本身：32px 见方的按钮配 24px 图标，正好放进 34px 标题栏。
         let tool = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id).ghost().icon(Icon::new(icon).size(px(18.))).tooltip(tip)
+            Button::new(id).ghost().icon(Icon::new(icon)).with_size(px(32.)).tooltip(tip)
         };
         h_flex()
             .id("title-actions")
