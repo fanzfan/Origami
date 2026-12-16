@@ -240,7 +240,7 @@ pub fn open_preview(
 }
 
 fn load(archive: &Path, entry: &str, password: Option<String>, encoding: &str) -> Result<Preview, String> {
-    origami_core::preview::preview_entry(archive, entry, password, origami_core::LazyPasswords::none(), encoding)
+    origami_core::preview::preview_entry(archive, entry, password, crate::jobs::lazy_passwords(), encoding)
         .map_err(|e| e.to_string())
 }
 

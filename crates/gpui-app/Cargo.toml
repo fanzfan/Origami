@@ -44,6 +44,8 @@ windows = { version = "0.58", features = [
     "Win32_System_WinRT",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Dwm",
+    # 单实例转发时把前台权限让给主实例（AllowSetForegroundWindow）。
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]

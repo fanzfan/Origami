@@ -116,10 +116,31 @@ impl Settings {
     pub fn load() -> Self {
         let mut s = std::fs::read(Self::file())
             .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .map(Self::from_json_lenient)
             .unwrap_or_default();
         s.sanitize();
         s
+    }
+
+    /// 按字段读取：某个字段类型不对只回退这一项（同 Tauri 版 `loadSettings` 逐项回退），
+    /// 不因为一处损坏把所有设置都重置掉。
+    fn from_json_lenient(v: serde_json::Value) -> Self {
+        if let Ok(s) = serde_json::from_value::<Settings>(v.clone()) {
+            return s;
+        }
+        let serde_json::Value::Object(file) = v else { return Settings::default() };
+        let mut merged = serde_json::to_value(Settings::default()).unwrap_or_default();
+        for (key, value) in file {
+            let mut trial = merged.clone();
+            if let Some(obj) = trial.as_object_mut() {
+                obj.insert(key, value);
+            }
+            if serde_json::from_value::<Settings>(trial.clone()).is_ok() {
+                merged = trial;
+            }
+        }
+        serde_json::from_value(merged).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -140,8 +161,8 @@ impl Settings {
     }
 }
 
-/// GPUI 全局设置。
-pub struct AppSettings(pub Settings);
+/// GPUI 全局设置；第二项表示内存里有尚未写盘的改动（见 `update_transient`）。
+pub struct AppSettings(pub Settings, bool);
 
 impl Global for AppSettings {}
 
@@ -149,7 +170,7 @@ impl AppSettings {
     /// 启动时调用一次：读盘并应用。
     pub fn init(cx: &mut App) {
         let s = Settings::load();
-        cx.set_global(AppSettings(s));
+        cx.set_global(AppSettings(s, false));
         apply(cx);
     }
 
@@ -157,16 +178,29 @@ impl AppSettings {
         &cx.global::<AppSettings>().0
     }
 
-    /// 修改设置：夹紧取值、写盘、应用到界面并刷新所有窗口。
+    /// 修改设置：夹紧取值、有变化时写盘，并应用到界面、刷新所有窗口。
     pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
-        let changed = {
-            let g = cx.global_mut::<AppSettings>();
-            let before = g.0.clone();
-            f(&mut g.0);
-            g.0.sanitize();
+        Self::update_with(cx, true, f);
+    }
+
+    /// 同 [`update`](Self::update)，但不写盘：滑块拖动过程中每一步都会调用，
+    /// 只在松手时（或下一次 `update`）写一次。
+    pub fn update_transient(cx: &mut App, f: impl FnOnce(&mut Settings)) {
+        Self::update_with(cx, false, f);
+    }
+
+    fn update_with(cx: &mut App, persist: bool, f: impl FnOnce(&mut Settings)) {
+        let g = cx.global_mut::<AppSettings>();
+        let before = g.0.clone();
+        f(&mut g.0);
+        g.0.sanitize();
+        let changed = before != g.0;
+        let dirty = &mut g.1;
+        *dirty |= changed;
+        if persist && *dirty {
             g.0.save();
-            before != g.0
-        };
+            g.1 = false;
+        }
         if changed {
             apply(cx);
         }
@@ -182,4 +216,19 @@ pub fn apply(cx: &mut App) {
     crate::i18n::set_language(&s.language);
     crate::theme::apply_theme(&s, cx);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn bad_field_falls_back_alone() {
+        let v = serde_json::json!({ "theme": "forest", "scale": "big", "level": 3, "recent": 5 });
+        let s = Settings::from_json_lenient(v);
+        assert_eq!(s.theme, "forest");
+        assert_eq!(s.level, 3);
+        assert_eq!(s.scale, Settings::default().scale);
+        assert!(s.recent.is_empty());
+    }
 }

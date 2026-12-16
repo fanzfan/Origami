@@ -423,9 +423,34 @@ pub fn parse_separator(raw: &str) -> Option<String> {
 
 // ---------------- 公开接口 ----------------
 
+/// 所有公开接口串行执行：`passwords.json` 与 `__vault__` 都是读改写，界面上快速连续
+/// 增删（各自在后台线程）时不加锁会互相覆盖，留下本该删掉的明文或丢掉新加的密码。
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn locked<R>(f: impl FnOnce(Store<'static>) -> R) -> R {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f(default_store())
+}
+
+/// 在后台线程保存密码，`used` 时再标记刚刚成功使用。凭据库可能弹系统授权（macOS 钥匙串），
+/// 不能放在界面线程上等用户回答。
+pub fn save_in_background(password: String, used: bool) {
+    let spawned = std::thread::Builder::new().name("save-password".into()).spawn(move || {
+        if let Err(e) = add(password.clone(), None) {
+            eprintln!("保存密码失败：{e:#}");
+        }
+        if used {
+            mark_used(&password);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("保存密码失败：{e}");
+    }
+}
+
 /// 引擎回退时尝试的已存密码，按列表（用户可调整的）顺序。会读一次凭据库。
 pub fn candidates() -> Vec<String> {
-    default_store().candidates()
+    locked(|s| s.candidates())
 }
 
 /// 引擎用的惰性回退密码：只有显式密码失败、真的需要回退时才读凭据库。
@@ -435,42 +460,42 @@ pub fn lazy() -> LazyPasswords {
 
 /// 保存一个密码；已存在（按指纹）时只更新备注，不碰凭据库。
 pub fn add(password: String, label: Option<String>) -> anyhow::Result<()> {
-    default_store().add(password, label)
+    locked(|s| s.add(password, label))
 }
 
 /// 标记某个密码刚刚成功使用过（按指纹匹配，不读凭据库）。
 pub fn mark_used(password: &str) {
-    default_store().mark_used(password)
+    locked(|s| s.mark_used(password))
 }
 
 /// 列表元数据（不含明文，不读凭据库）。
 pub fn list_meta() -> Vec<PwMeta> {
-    default_store().list_meta()
+    locked(|s| s.list_meta())
 }
 
 /// 读取全部明文（仅在用户主动“显示密码”且已过系统认证后调用）。
 pub fn reveal_all() -> Vec<RevealedPassword> {
-    default_store().reveal_all()
+    locked(|s| s.reveal_all())
 }
 
 /// 删除一条（索引与凭据同步删除）。
 pub fn remove(id: &str) -> anyhow::Result<()> {
-    default_store().remove(id)
+    locked(|s| s.remove(id))
 }
 
 /// 按给定 id 顺序重排；未列出的条目保持相对顺序追加到末尾。
 pub fn reorder(order: &[String]) -> anyhow::Result<()> {
-    default_store().reorder(order)
+    locked(|s| s.reorder(order))
 }
 
 /// 导出全部明文到文本文件（`sep` 为 None / 空时按换行分隔）。
 pub fn export_to_file(path: &Path, sep: Option<&str>) -> anyhow::Result<ExportReport> {
-    default_store().export_to_file(path, sep)
+    locked(|s| s.export_to_file(path, sep))
 }
 
 /// 从文本文件导入（`sep` 为 None / 空时按换行分隔），重复的跳过。
 pub fn import_from_file(path: &Path, sep: Option<&str>) -> anyhow::Result<ImportReport> {
-    default_store().import_from_file(path, sep)
+    locked(|s| s.import_from_file(path, sep))
 }
 
 #[cfg(test)]

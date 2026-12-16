@@ -15,6 +15,7 @@
 mod ask;
 mod dialogs;
 mod i18n;
+mod instance;
 mod jobs;
 mod main_window;
 mod mini;
@@ -33,6 +34,7 @@ use gpui_kit::*;
 use main_window::OrigamiWindow;
 use mini::{MiniWindow, QuickTask};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// 命令行解析结果。
 #[derive(Debug, PartialEq)]
@@ -150,13 +152,15 @@ pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
         ..TitleBar::window_options()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             let mut view = OrigamiWindow::new(window, cx);
             if !paths.is_empty() {
                 view.open_or_compress(paths, window, cx);
             }
             view
-        })
+        });
+        cx.default_global::<Dispatcher>().main = Some((window.window_handle(), view.downgrade()));
+        view
     })
     .detach_and_log_err(cx);
 }
@@ -178,21 +182,157 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| {
+        let view = cx.new(|cx| {
             let mut view = MiniWindow::new(tasks, cx);
             view.observe_appearance(window, cx);
             // 铺满整窗的卡片：Win11 描边染成卡片色并保持圆角（同 Tauri 版迷你窗）。
             platform::material::set_border_color(theme::palette(cx).bg_elev, window);
             view
-        })
+        });
+        cx.default_global::<Dispatcher>().mini = Some(view.downgrade());
+        view
     })
     .detach_and_log_err(cx);
 }
 
+/// 快捷任务、ask 请求的合并时间窗。资源管理器多选后用右键菜单时，每个文件各起一个
+/// 进程，参数陆续转发过来；在这段时间内到达的同类请求合并成一个任务。
+const BATCH_WINDOW: Duration = Duration::from_millis(350);
+
+/// 主实例的启动请求调度（本进程的命令行和其他进程转发来的参数都走这里）。
+#[derive(Default)]
+struct Dispatcher {
+    /// 等待合并的快捷任务 / ask 请求。
+    batch: Vec<Launch>,
+    flush_scheduled: bool,
+    main: Option<(AnyWindowHandle, WeakEntity<OrigamiWindow>)>,
+    mini: Option<WeakEntity<MiniWindow>>,
+}
+
+impl Global for Dispatcher {}
+
+/// 合并一批请求：同格式的快捷压缩并成一个归档（源去重、保持顺序），快捷解压依次排队；
+/// ask 的压缩源并成一个窗口，ask 的解压归档并成一个队列。
+fn merge_batch(batch: Vec<Launch>) -> (Vec<QuickTask>, Vec<PathBuf>, Vec<PathBuf>) {
+    fn push_unique(into: &mut Vec<PathBuf>, from: Vec<PathBuf>) {
+        for p in from {
+            if !into.contains(&p) {
+                into.push(p);
+            }
+        }
+    }
+    let mut compress: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut extract: Vec<QuickTask> = Vec::new();
+    let (mut ask_extract, mut ask_compress) = (Vec::new(), Vec::new());
+    for launch in batch {
+        match launch {
+            Launch::Quick(tasks) => {
+                for task in tasks {
+                    match task {
+                        QuickTask::Compress { format, sources } => {
+                            match compress.iter_mut().find(|(f, _)| *f == format) {
+                                Some((_, all)) => push_unique(all, sources),
+                                None => {
+                                    let mut all = Vec::new();
+                                    push_unique(&mut all, sources);
+                                    compress.push((format, all));
+                                }
+                            }
+                        }
+                        t @ QuickTask::Extract { .. } => {
+                            if !extract.contains(&t) {
+                                extract.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            Launch::Ask(AskLaunch::Extract(p)) => push_unique(&mut ask_extract, p),
+            Launch::Ask(AskLaunch::Compress(p)) => push_unique(&mut ask_compress, p),
+            Launch::Main(_) => {}
+        }
+    }
+    let mut quick: Vec<QuickTask> =
+        compress.into_iter().map(|(format, sources)| QuickTask::Compress { format, sources }).collect();
+    quick.extend(extract);
+    (quick, ask_extract, ask_compress)
+}
+
+fn dispatch(launch: Launch, cx: &mut App) {
+    match launch {
+        Launch::Main(paths) => open_in_main(paths, cx),
+        other => {
+            let d = cx.default_global::<Dispatcher>();
+            d.batch.push(other);
+            if d.flush_scheduled {
+                return;
+            }
+            d.flush_scheduled = true;
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(BATCH_WINDOW).await;
+                let _ = cx.update(flush_batch);
+            })
+            .detach();
+        }
+    }
+}
+
+fn flush_batch(cx: &mut App) {
+    let d = cx.default_global::<Dispatcher>();
+    d.flush_scheduled = false;
+    let batch = std::mem::take(&mut d.batch);
+    let mini = d.mini.clone();
+    let (quick, ask_extract, ask_compress) = merge_batch(batch);
+    if !quick.is_empty() {
+        // 小窗还在跑：接到它的队列后面；已结束（或在报错 / 收尾）就另开一个。
+        let queued = mini
+            .and_then(|m| m.update(cx, |m, cx| m.enqueue(quick.clone(), cx)).ok())
+            .unwrap_or(false);
+        if !queued {
+            open_mini_window(quick, cx);
+        }
+    }
+    if !ask_extract.is_empty() {
+        ask::open_ask_window(AskTask::Extract(ask_extract), cx);
+    }
+    if !ask_compress.is_empty() {
+        ask::open_ask_window(AskTask::Compress(ask_compress), cx);
+    }
+    cx.activate(true);
+}
+
+/// 打开请求：主窗口已在就交给它并提到前面，否则新开一个。
+fn open_in_main(paths: Vec<PathBuf>, cx: &mut App) {
+    if let Some((handle, view)) = cx.default_global::<Dispatcher>().main.clone() {
+        let shown = handle
+            .update(cx, |_, window, cx| {
+                let Some(view) = view.upgrade() else { return false };
+                if !paths.is_empty() {
+                    view.update(cx, |view, cx| view.open_or_compress(paths.clone(), window, cx));
+                }
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false);
+        if shown {
+            cx.activate(true);
+            return;
+        }
+    }
+    open_main_window_with(paths, cx);
+    cx.activate(true);
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let launch = parse_args(&args);
+    // 必须在起任何线程（包括单实例的监听线程）之前读本地时区。
     main_window::init_local_offset();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 已有实例在运行：把参数交给它，本进程直接退出。
+    let forwarded = match instance::acquire(&args) {
+        instance::Role::Forwarded => return,
+        instance::Role::Primary(rx) => rx,
+    };
+    let launch = parse_args(&args);
     gpui_kit::application()
         .with_assets(shell::assets::AppAssets)
         .run(move |cx| {
@@ -207,19 +347,27 @@ fn main() {
                 }
             })
             .detach();
-            match launch {
-                Launch::Main(paths) => open_main_window_with(paths, cx),
-                Launch::Quick(tasks) => open_mini_window(tasks, cx),
-                Launch::Ask(AskLaunch::Extract(p)) => ask::open_ask_window(AskTask::Extract(p), cx),
-                Launch::Ask(AskLaunch::Compress(p)) => ask::open_ask_window(AskTask::Compress(p), cx),
-            }
+            dispatch(launch, cx);
             cx.activate(true);
+            // 其他进程转发来的参数（单实例）。
+            cx.spawn(async move |cx: &mut AsyncApp| loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let mut got = Vec::new();
+                while let Ok(args) = forwarded.try_recv() {
+                    got.push(args);
+                }
+                if got.is_empty() {
+                    continue;
+                }
+                cx.update(|cx| got.iter().for_each(|args| dispatch(parse_args(args), cx)));
+            })
+            .detach();
         });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, parse_deep_link, AskLaunch, Launch, QuickTask};
+    use super::{merge_batch, parse_args, parse_deep_link, AskLaunch, Launch, QuickTask};
     use std::path::PathBuf;
 
     fn args(a: &[&str]) -> Vec<String> {
@@ -247,6 +395,34 @@ mod tests {
         assert_eq!(parse_args(&args(&["--compress=ask", "x"])), Launch::Ask(AskLaunch::Compress(vec!["x".into()])));
         // 没有路径时只打开主窗口。
         assert_eq!(parse_args(&args(&["--extract=smart"])), Launch::Main(vec![]));
+    }
+
+    #[test]
+    fn merges_forwarded_requests() {
+        // 多选后右键「压缩为 zip」：每个文件一个进程，合并成一个归档。
+        let batch = ["a", "b", "a"]
+            .iter()
+            .map(|p| parse_args(&args(&["--compress=zip", p])))
+            .chain([
+                parse_args(&args(&["--compress=7z", "c"])),
+                parse_args(&args(&["--extract=smart", "x.zip"])),
+                parse_args(&args(&["--extract=smart", "x.zip"])),
+                parse_args(&args(&["--compress=ask", "d"])),
+                parse_args(&args(&["--compress=ask", "e"])),
+                parse_args(&args(&["--extract=ask", "y.zip"])),
+            ])
+            .collect();
+        let (quick, ask_extract, ask_compress) = merge_batch(batch);
+        assert_eq!(
+            quick,
+            vec![
+                QuickTask::Compress { format: "zip".into(), sources: vec!["a".into(), "b".into()] },
+                QuickTask::Compress { format: "7z".into(), sources: vec!["c".into()] },
+                QuickTask::Extract { mode: "smart".into(), path: "x.zip".into() },
+            ]
+        );
+        assert_eq!(ask_extract, vec![PathBuf::from("y.zip")]);
+        assert_eq!(ask_compress, vec![PathBuf::from("d"), PathBuf::from("e")]);
     }
 
     #[test]

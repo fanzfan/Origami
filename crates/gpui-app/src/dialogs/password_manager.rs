@@ -76,6 +76,8 @@ pub struct PasswordManager {
     /// id → 明文。仅在勾选“显示密码”时加载，取消即清空（不缓存明文）。
     secrets: HashMap<String, String>,
     reveal: bool,
+    /// 每次 `refresh` 加一；后台结果只在仍是最新一次刷新时采用，旧结果不覆盖新结果。
+    refresh_gen: u64,
     io_busy: bool,
     new_pw: Entity<InputState>,
     new_label: Entity<InputState>,
@@ -108,6 +110,7 @@ impl PasswordManager {
             list: Vec::new(),
             secrets: HashMap::new(),
             reveal: false,
+            refresh_gen: 0,
             io_busy: false,
             new_pw,
             new_label,
@@ -140,6 +143,8 @@ impl PasswordManager {
     /// 重新读取列表元数据；正在显示明文时同时刷新明文。
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let reveal = self.reveal;
+        self.refresh_gen += 1;
+        let generation = self.refresh_gen;
         run_bg(
             window,
             cx,
@@ -148,7 +153,10 @@ impl PasswordManager {
                 let secrets = reveal.then(passwords::reveal_all);
                 (list, secrets)
             },
-            |this, (list, secrets), _, cx| {
+            move |this, (list, secrets), _, cx| {
+                if this.refresh_gen != generation {
+                    return;
+                }
                 this.list = list;
                 if let Some(s) = secrets {
                     if this.reveal {

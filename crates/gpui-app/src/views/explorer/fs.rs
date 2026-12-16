@@ -219,16 +219,11 @@ pub fn fmt_size(n: u64) -> String {
     }
 }
 
-/// 本机时区相对 UTC 的偏移（秒）。首次调用时读取；读不到按 UTC。
-fn local_offset() -> i64 {
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| time::UtcOffset::current_local_offset().map(|o| o.whole_seconds() as i64).unwrap_or(0))
-}
-
 /// Unix 时间戳 → 本地 "YYYY-MM-DD HH:MM"；None / 0 显示 "—"（同 `api.ts` 的 `fmtDate`）。
 pub fn fmt_date(ts: Option<i64>) -> String {
     match ts {
-        Some(t) if t != 0 => fmt_date_with_offset(t, local_offset()),
+        // 本地时区见 `main_window::local_offset_at`（macOS / Linux 多线程下用启动时取到的偏移）。
+        Some(t) if t != 0 => fmt_date_with_offset(t, crate::main_window::local_offset_at(t).whole_seconds() as i64),
         _ => "—".into(),
     }
 }

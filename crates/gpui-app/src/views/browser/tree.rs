@@ -254,12 +254,11 @@ pub fn group_digits(n: u64) -> String {
 }
 
 /// Unix 时间戳 → 本地时间 "YYYY-MM-DD HH:MM"；无值（或 0）显示 "—"，同 Tauri 版 `fmtDate`。
-/// 读不到本地时区（如 Linux 多线程下）时按 UTC 显示。
+/// 本地时区见 [`crate::main_window::local_offset_at`]。
 pub fn fmt_date(ts: Option<i64>) -> String {
     let Some(ts) = ts.filter(|&t| t != 0) else { return "—".into() };
     let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(ts) else { return "—".into() };
-    let off = time::UtcOffset::local_offset_at(utc).unwrap_or(time::UtcOffset::UTC);
-    fmt_with_offset(utc, off)
+    fmt_with_offset(utc, crate::main_window::local_offset_at(ts))
 }
 
 fn fmt_with_offset(utc: time::OffsetDateTime, off: time::UtcOffset) -> String {

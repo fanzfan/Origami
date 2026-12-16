@@ -58,6 +58,8 @@ pub struct OrigamiWindow {
     /// 上次施加的窗口材质参数（材质、透明度、主题、深浅），变化时才重新施加。
     material_key: Option<(String, u8, String, bool)>,
     browser_sub: Option<Subscription>,
+    /// 下一次渲染时把焦点交给文件浏览列表（进入 / 回到文件浏览时；有些入口拿不到 `window`）。
+    focus_explorer: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -94,6 +96,7 @@ impl OrigamiWindow {
             window_title: String::new(),
             material_key: None,
             browser_sub: None,
+            focus_explorer: false,
             _subs: subs,
         };
         this.sync_material(window, cx);
@@ -234,9 +237,17 @@ impl OrigamiWindow {
         let password = info.used_password.clone().or(password);
         let loaded = LoadedArchive { path: path.clone(), info, password, encoding: encoding.clone() };
         self.encoding = encoding;
+        let same_archive = self.archive.as_ref().is_some_and(|a| a.path == path);
         self.archive = Some(loaded.clone());
+        // 同一个归档重新读取（增删条目、换编码）：沿用浏览视图，保留目录、排序和搜索。
+        if let (true, Some(browser)) = (same_archive, self.browser.clone()) {
+            browser.update(cx, |b, cx| b.replace_archive(loaded, cx));
+            self.archive_cwd = browser.read(cx).cwd();
+            cx.notify();
+            return;
+        }
         self.archive_cwd.clear();
-        // 归档内容变了（换包、增删、换编码）就重建浏览视图。
+        // 换了归档才重建浏览视图。
         let browser = cx.new(|cx| ArchiveBrowser::new(loaded, window, cx));
         self.browser_sub = Some(cx.subscribe_in(&browser, window, |this, _, action: &AppAction, window, cx| {
             this.handle_action(action.clone(), window, cx)
@@ -267,6 +278,7 @@ impl OrigamiWindow {
         self.browser = None;
         self.browser_sub = None;
         self.archive_cwd.clear();
+        self.focus_explorer = self.in_explorer;
         cx.notify();
     }
 
@@ -286,6 +298,7 @@ impl OrigamiWindow {
         };
         explorer.update(cx, |e, cx| e.navigate(path, cx));
         self.in_explorer = true;
+        self.focus_explorer = true;
         cx.notify();
     }
 
@@ -298,6 +311,11 @@ impl OrigamiWindow {
     /// 扩展名看不出时按内容再确认一次（同 Tauri 版 `openOrCompress`）。
     pub fn open_or_compress(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
+            return;
+        }
+        // 单实例转发来的打开请求可能在任务进行中到达，不能把正在处理的归档换掉。
+        if self.busy() {
+            toast::push(window, cx, ToastKind::Info, tr("gpui.app.busy"));
             return;
         }
         if paths.len() == 1 {
@@ -398,6 +416,11 @@ impl OrigamiWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 进度层只挡鼠标，快捷键（如 Delete）仍可能在任务进行中再起一个任务；
+        // 同时只允许一个，否则第一个结束时会把第二个的进度层和取消按钮一起清掉。
+        if self.busy() {
+            return;
+        }
         let subject = self.archive.as_ref().map(|a| file_name(&a.path)).unwrap_or_default();
         let job = jobs::spawn(kind, subject, work);
         let icon = match kind {
@@ -453,8 +476,7 @@ impl OrigamiWindow {
                 // 用户输入的密码解压成功：存进密码库，下次自动尝试（同 Tauri 版）。
                 if r.is_ok() {
                     if let Some(pw) = &password {
-                        let _ = crate::platform::passwords::add(pw.clone(), None);
-                        crate::platform::passwords::mark_used(pw);
+                        crate::platform::passwords::save_in_background(pw.clone(), true);
                     }
                 }
                 r
@@ -675,25 +697,28 @@ impl OrigamiWindow {
     }
 
     /// 把单个条目解压到缓存目录，再用系统默认程序打开（同 Tauri 版 `extract_entry_to_temp`）。
+    /// 解压单个条目到缓存目录再交给系统默认程序（同 Tauri 版 `extract_entry_to_temp`）。
+    /// 走 `start_job`：有进度层和取消，任务进行中不会再起第二个（连点两次不会并行解到同一目录）。
     fn open_external(&mut self, entry: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = &self.archive else { return };
         let path = a.path.clone();
         let password = password.or_else(|| a.password.clone());
         let encoding = a.encoding.clone();
-        let task = cx.background_executor().spawn({
-            let entry = entry.clone();
-            async move { extract_entry_to_temp(&path, &entry, password, &encoding) }
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(file) => cx.open_with_system(&file),
+        let retry_entry = entry.clone();
+        self.start_job(
+            JobKind::Extract,
+            "app.status.extracting",
+            move |ctx| {
+                extract_entry_to_temp(ctx, &path, &entry, password, &encoding).map(|p| p.to_string_lossy().into_owned())
+            },
+            move |this, result, window, cx| match result {
+                Ok(file) => cx.open_with_system(Path::new(&file)),
                 Err(JobError::PasswordRequired) => {
                     this.ask_password(window, cx, move |this, pw, window, cx| {
                         if let Some(a) = &mut this.archive {
                             a.password = Some(pw.clone());
                         }
-                        this.open_external(entry.clone(), Some(pw), window, cx);
+                        this.open_external(retry_entry.clone(), Some(pw), window, cx);
                     });
                 }
                 Err(JobError::Cancelled) => {}
@@ -703,9 +728,10 @@ impl OrigamiWindow {
                     window,
                     cx,
                 ),
-            });
-        })
-        .detach();
+            },
+            window,
+            cx,
+        );
     }
 
     fn cancel_job(&mut self, cx: &mut Context<Self>) {
@@ -961,6 +987,12 @@ impl Render for OrigamiWindow {
         }
         let p = palette(cx);
         let alpha = Self::surface_alpha(cx);
+        // 文件浏览的快捷键（Backspace、Enter、全选）要求列表有焦点。
+        if std::mem::take(&mut self.focus_explorer) && self.browser.is_none() && self.in_explorer {
+            if let Some(e) = &self.explorer {
+                e.focus_handle(cx).focus(window, cx);
+            }
+        }
 
         let body: AnyElement = if let Some(b) = &self.browser {
             b.clone().into_any_element()
@@ -1004,21 +1036,27 @@ pub fn file_name(p: &Path) -> String {
 }
 
 /// 单个条目解压到 `cache_dir()/open/<哈希>/` 并返回完整路径（同 Tauri 版 `extract_entry_to_temp`）。
-fn extract_entry_to_temp(archive: &Path, entry: &str, password: Option<String>, encoding: &str) -> Result<PathBuf, JobError> {
+fn extract_entry_to_temp(
+    ctx: &Ctx,
+    archive: &Path,
+    entry: &str,
+    password: Option<String>,
+    encoding: &str,
+) -> origami_core::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
+    let missing = || origami_core::Error::Other(anyhow::anyhow!("{entry}"));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     archive.hash(&mut h);
     entry.hash(&mut h);
     let dest = crate::paths::cache_dir().join("open").join(format!("{:016x}", h.finish()));
-    std::fs::create_dir_all(&dest).map_err(|e| JobError::Other(e.to_string()))?;
+    std::fs::create_dir_all(&dest).map_err(|e| origami_core::Error::Other(e.into()))?;
     let opts = jobs::extract_opts_with(password, encoding, vec![entry.to_string()], false);
-    origami_core::extract::extract(&Ctx::silent(), archive, &dest, &opts).map_err(JobError::from_engine)?;
-    let rel = origami_core::sanitize_rel_path(entry).ok_or_else(|| JobError::Other(entry.to_string()))?;
-    let out = dest.join(rel);
+    origami_core::extract::extract(ctx, archive, &dest, &opts)?;
+    let out = dest.join(origami_core::sanitize_rel_path(entry).ok_or_else(missing)?);
     if out.exists() {
         Ok(out)
     } else {
-        Err(JobError::Other(entry.to_string()))
+        Err(missing())
     }
 }
 
@@ -1031,30 +1069,14 @@ pub fn init_local_offset() {
 
 static LOCAL_OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
 
-/// Unix 时间戳 → 本地时间 "YYYY-MM-DD HH:MM"（同 Tauri 版 `fmtDate`）。
-#[allow(dead_code)] // 供归档浏览 / 文件浏览显示修改时间
-pub fn format_time(ts: i64) -> String {
-    let ts = ts + LOCAL_OFFSET.get().copied().unwrap_or(0);
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let (h, m) = (secs / 3600, secs % 3600 / 60);
-    // 公历换算（Howard Hinnant 的 civil_from_days）。
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(mo <= 2);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn formats_time() {
-        assert_eq!(super::format_time(0).len(), 16);
-    }
+/// 某一时刻的本地时区偏移。能按日期取（含夏令时）就按日期取；macOS / Linux 上进程已多线程时
+/// `time` 拒绝读取，退回启动时（单线程阶段）由 [`init_local_offset`] 取到的偏移。
+pub fn local_offset_at(ts: i64) -> time::UtcOffset {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .ok()
+        .and_then(|utc| time::UtcOffset::local_offset_at(utc).ok())
+        .unwrap_or_else(|| {
+            let secs = LOCAL_OFFSET.get().copied().unwrap_or(0);
+            time::UtcOffset::from_whole_seconds(secs as i32).unwrap_or(time::UtcOffset::UTC)
+        })
 }

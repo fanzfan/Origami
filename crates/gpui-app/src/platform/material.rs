@@ -11,6 +11,7 @@
 //! 由 shell 在根节点用 [`root_background`]（或 [`root_background_alpha`]）上色。
 
 use crate::settings::Settings;
+#[cfg(target_os = "windows")]
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 
@@ -35,6 +36,8 @@ pub fn root_background_alpha(s: &Settings) -> f32 {
 }
 
 /// 亚克力不透明度（10..=95，单位 %）→ 0..=255，同 Tauri 版 `Math.round(v / 100 * 255)`。
+/// 只有 Windows 亚克力用到；其他平台仅测试调用。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn acrylic_alpha(opacity_percent: u8) -> u8 {
     let v = opacity_percent.clamp(crate::settings::ACRYLIC_OPACITY_MIN, crate::settings::ACRYLIC_OPACITY_MAX);
     ((v as f32 / 100.0) * 255.0).round() as u8

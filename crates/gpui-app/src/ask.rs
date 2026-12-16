@@ -47,6 +47,8 @@ enum Layout {
     Progress,
     /// 进度视图上叠着输入密码框：进度窗太矮，放不下对话框。
     Password,
+    /// 任务失败：错误说明可能有好几行，进度窗的高度放不下。
+    Error,
 }
 
 impl Layout {
@@ -56,6 +58,7 @@ impl Layout {
             Layout::Create => (520., 720.),
             Layout::Progress => (480., 190.),
             Layout::Password => (480., 360.),
+            Layout::Error => (480., 300.),
         }
     }
 }
@@ -282,8 +285,7 @@ impl AskWindow {
             Ok(out) => {
                 if let Some(args) = &extract {
                     if let Some(pw) = &args.password {
-                        let _ = crate::platform::passwords::add(pw.clone(), None);
-                        crate::platform::passwords::mark_used(pw);
+                        crate::platform::passwords::save_in_background(pw.clone(), true);
                     }
                     if AppSettings::get(cx).open_after_extract {
                         let out = if out.is_empty() { args.dest.clone() } else { PathBuf::from(out) };
@@ -324,6 +326,7 @@ impl AskWindow {
                 };
                 let key = if kind == JobKind::Compress { "app.error.compress" } else { "app.error.extract" };
                 running.error = Some(tr_with(key, &[("message", message)]));
+                self.set_layout(Layout::Error, window, cx);
             }
         }
         cx.notify();

@@ -49,7 +49,9 @@ pub struct MiniWindow {
     /// 有任务失败（不含取消）。
     failed: bool,
     cancelled: bool,
-    /// 最后一个错误（已翻成人话）；有值时停下等用户关闭。
+    /// 运行中最后一个错误（已翻成人话）；队列跑完前只记录，不显示。
+    last_error: Option<String>,
+    /// 队列全部跑完后要显示的错误；有值时停下等用户关闭（同 Tauri 版，整条队列跑完才报错）。
     error: Option<String>,
     done: bool,
     /// 需要转交主窗口打开的归档（如需要密码）。
@@ -73,6 +75,7 @@ impl MiniWindow {
             verb: if all_extract { Verb::Extract } else { Verb::Compress },
             failed: false,
             cancelled: false,
+            last_error: None,
             error: None,
             done: false,
             handoff: Vec::new(),
@@ -88,6 +91,29 @@ impl MiniWindow {
     pub fn observe_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._appearance =
             Some(cx.observe_window_appearance(window, |_, _, cx| crate::theme::on_system_appearance_changed(cx)));
+    }
+
+    /// 单实例转发来的快捷任务接到队列后面。小窗已经结束、正在报错或收尾时返回 false，
+    /// 由调用方另开一个小窗。
+    pub fn enqueue(&mut self, tasks: Vec<QuickTask>, cx: &mut Context<Self>) -> bool {
+        if self.error.is_some() || self.done || self.close_requested {
+            return false;
+        }
+        if tasks.iter().any(|t| matches!(t, QuickTask::Compress { .. })) {
+            self.verb = Verb::Compress;
+        }
+        self.queue.extend(tasks);
+        if self.job.is_none() {
+            self.next(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// 只关闭小窗自己；主窗口等其他窗口还在时进程继续运行（最后一个窗口关闭才退出）。
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.close_requested = true;
+        cx.notify();
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {
@@ -112,7 +138,7 @@ impl MiniWindow {
                 self.verb = Verb::Compress;
                 let Some(dest) = jobs::ext_for_format(&format).and_then(|e| jobs::default_create_dest(&sources, e)) else {
                     self.failed = true;
-                    self.error = Some(tr(&format!("task.failed.{}", self.verb.key())));
+                    self.last_error = Some(tr(&format!("task.failed.{}", self.verb.key())));
                     self.next(cx);
                     return;
                 };
@@ -143,7 +169,7 @@ impl MiniWindow {
                         }
                         Err(e) => {
                             this.failed = true;
-                            this.error = Some(explain_error(&e.token()));
+                            this.last_error = Some(explain_error(&e.token()));
                         }
                     }
                     this.next(cx);
@@ -167,23 +193,23 @@ impl MiniWindow {
             return;
         }
         if self.failed {
-            // 停在错误信息上，等用户点“关闭”。
-            if self.error.is_none() {
-                self.error = Some(tr(&format!("task.failed.{}", self.verb.key())));
-            }
+            // 全部跑完才停在错误信息上，等用户点“关闭”。
+            self.error = Some(
+                self.last_error.take().unwrap_or_else(|| tr(&format!("task.failed.{}", self.verb.key()))),
+            );
             cx.notify();
             return;
         }
         if self.cancelled {
-            cx.quit();
+            self.close(cx);
             return;
         }
         // 全部成功：让 100% 状态停留一瞬再退出。
         self.done = true;
         cx.notify();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(800)).await;
-            cx.update(|cx| cx.quit());
+            let _ = this.update(cx, |this, cx| this.close(cx));
         })
         .detach();
     }
@@ -214,7 +240,7 @@ impl Render for MiniWindow {
                 Button::new("mini-close")
                     .small()
                     .label(tr("common.close"))
-                    .on_click(|_, _, cx| cx.quit())
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
                     .into_any_element(),
             ),
             Tone::Running => {

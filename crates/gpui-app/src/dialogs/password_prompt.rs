@@ -46,9 +46,7 @@ impl PasswordPrompt {
             return;
         }
         if self.save {
-            if let Err(e) = crate::platform::passwords::add(pw.clone(), None) {
-                eprintln!("保存密码失败：{e:#}");
-            }
+            crate::platform::passwords::save_in_background(pw.clone(), false);
         }
         cx.emit(PromptEvent::Submit(pw));
     }

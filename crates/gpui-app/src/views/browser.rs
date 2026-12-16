@@ -151,6 +151,33 @@ impl ArchiveBrowser {
         this
     }
 
+    /// 同一个归档重新读取后（增删条目、换编码）换上新列表，保留当前目录、排序、搜索和
+    /// 仍然存在的选中项（同 Tauri 版 `key={archivePath}`，只在换归档时重建视图）。
+    pub fn replace_archive(&mut self, archive: LoadedArchive, cx: &mut Context<Self>) {
+        let entries = &archive.info.entries;
+        let exists = |p: &str| {
+            let prefix = format!("{p}/");
+            entries.iter().any(|e| {
+                let norm = e.path.trim_end_matches('/');
+                norm == p || norm.starts_with(&prefix)
+            })
+        };
+        // 当前目录被删掉（或换编码后名字变了）就逐级回退到仍存在的上级。
+        while !self.cwd.is_empty() && !exists(&self.cwd) {
+            self.cwd = self.cwd.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default();
+        }
+        self.selected.retain(|p| exists(p));
+        if self.last_clicked.as_deref().is_some_and(|p| !exists(p)) {
+            self.last_clicked = None;
+        }
+        self.editable = tree::is_editable_format(&archive.info.format) && archive.info.volumes.is_none();
+        self.archive = archive;
+        self.loading = false;
+        self.recompute();
+        cx.emit(AppAction::CwdChanged(self.cwd()));
+        cx.notify();
+    }
+
     pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
         self.loading = loading;
         cx.notify();

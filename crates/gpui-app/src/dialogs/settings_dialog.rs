@@ -63,10 +63,16 @@ fn on_select(
 fn on_slider(
     f: fn(&mut Settings, f32),
 ) -> impl FnMut(&mut SettingsView, &Entity<SliderState>, &SliderEvent, &mut Window, &mut Context<SettingsView>) {
-    move |_, _, ev, _, cx| {
-        let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
-        let v = v.start();
-        AppSettings::update(cx, |s| f(s, v));
+    move |_, _, ev, _, cx| match ev {
+        // 拖动过程中只改内存并应用，松手时再写盘。
+        SliderEvent::Change(v) => {
+            let v = v.start();
+            AppSettings::update_transient(cx, |s| f(s, v));
+        }
+        SliderEvent::Release(v) => {
+            let v = v.start();
+            AppSettings::update(cx, |s| f(s, v));
+        }
     }
 }
 

@@ -213,6 +213,7 @@
  "gpui.explorer.menu.copyPathCount": "复制路径 ({{count}})",
  "gpui.passwords.moveUp": "上移",
  "gpui.passwords.moveDown": "下移",
+ "gpui.app.busy": "当前任务还在进行，请等它完成后再打开。",
  "gpui.passwords.saveFailed": "保存失败：{{message}}",
  "gpui.shell.title": "{{where}} 右键菜单",
  "gpui.shell.whereExplorer": "资源管理器",
