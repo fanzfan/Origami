@@ -785,14 +785,6 @@ impl OrigamiWindow {
 
     fn render_title_bar(&self, title: String, alpha: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let settings_tip = if cfg!(target_os = "macos") {
-            tr("app.title.settingsShortcutMac")
-        } else {
-            tr("app.title.settingsShortcutOther")
-        };
-        let tool = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id).ghost().small().icon(Icon::new(icon)).tooltip(tip)
-        };
         TitleBar::new()
             // 有材质时透出窗口底色（已按材质着色），否则用不透明底色。
             .bg(if alpha >= 1.0 { p.bg } else { p.bg.opacity(0.0) })
@@ -815,44 +807,66 @@ impl OrigamiWindow {
                             .text_color(p.text)
                             .child(title),
                     )
-                    .when(self.archive.is_some(), |d| {
-                        d.child(
-                            Button::new("close-archive")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::X))
-                                .label(tr("app.title.closeArchive"))
-                                .disabled(self.busy())
-                                .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
-                        )
-                    })
-                    .when(self.archive.is_none() && self.in_explorer, |d| {
-                        d.child(
-                            Button::new("go-home")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::House))
-                                .label(tr("app.title.home"))
-                                .tooltip(tr("app.title.returnHome"))
-                                .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
-                        )
-                    })
-                    .child(
-                        tool("shell-integration", IconName::SquareMenu, tr("app.title.shellIntegration"))
-                            .on_click(|_, window, cx| dialogs::shell_integration::open(window, cx)),
-                    )
-                    .child(
-                        tool("file-assoc", IconName::Link, tr("app.title.fileAssociations"))
-                            .on_click(|_, window, cx| dialogs::file_assoc::open(window, cx)),
-                    )
-                    .child(
-                        tool("password-manager", IconName::KeyRound, tr("app.title.passwordManager"))
-                            .on_click(|_, window, cx| dialogs::password_manager::open(window, cx)),
-                    )
-                    .child(
-                        tool("settings", IconName::Settings, settings_tip)
-                            .on_click(|_, window, cx| dialogs::settings_dialog::open(window, cx)),
-                    ),
+                    .child(self.render_title_actions(cx)),
+            )
+    }
+
+    /// 标题栏右侧的按钮组。
+    ///
+    /// TitleBar 把整条标题栏标成拖动区；Windows 的命中测试只要鼠标下有拖动区就返回
+    /// HTCAPTION，按下会进入系统移动循环并吞掉松开，按钮永远收不到点击。
+    /// 这里用 `occlude` 遮挡住下面的拖动区，按钮所在位置就不再被当作标题栏。
+    fn render_title_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings_tip = if cfg!(target_os = "macos") {
+            tr("app.title.settingsShortcutMac")
+        } else {
+            tr("app.title.settingsShortcutOther")
+        };
+        let tool = |id: &'static str, icon: IconName, tip: String| {
+            Button::new(id).ghost().icon(Icon::new(icon).size(px(18.))).tooltip(tip)
+        };
+        h_flex()
+            .id("title-actions")
+            .occlude()
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap_1()
+            .when(self.archive.is_some(), |d| {
+                d.child(
+                    Button::new("close-archive")
+                        .ghost()
+                        .icon(Icon::new(IconName::X))
+                        .label(tr("app.title.closeArchive"))
+                        .disabled(self.busy())
+                        .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
+                )
+            })
+            .when(self.archive.is_none() && self.in_explorer, |d| {
+                d.child(
+                    Button::new("go-home")
+                        .ghost()
+                        .icon(Icon::new(IconName::House))
+                        .label(tr("app.title.home"))
+                        .tooltip(tr("app.title.returnHome"))
+                        .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
+                )
+            })
+            .child(
+                tool("shell-integration", IconName::SquareMenu, tr("app.title.shellIntegration"))
+                    .on_click(|_, window, cx| dialogs::shell_integration::open(window, cx)),
+            )
+            .child(
+                tool("file-assoc", IconName::Link, tr("app.title.fileAssociations"))
+                    .on_click(|_, window, cx| dialogs::file_assoc::open(window, cx)),
+            )
+            .child(
+                tool("password-manager", IconName::KeyRound, tr("app.title.passwordManager"))
+                    .on_click(|_, window, cx| dialogs::password_manager::open(window, cx)),
+            )
+            .child(
+                tool("settings", IconName::Settings, settings_tip)
+                    .on_click(|_, window, cx| dialogs::settings_dialog::open(window, cx)),
             )
     }
 
