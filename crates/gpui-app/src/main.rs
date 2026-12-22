@@ -212,6 +212,8 @@ struct Dispatcher {
     inbox: Option<instance::Inbox>,
     /// 已经请求打开、但还没出现在 `cx.windows()` 里的窗口数。
     opening: usize,
+    /// 已安排稍后重新判断是否退出（等后台保存密码）。
+    quit_retry_scheduled: bool,
 }
 
 impl Global for Dispatcher {}
@@ -346,6 +348,21 @@ fn quit_if_idle(cx: &mut App) {
     let d = cx.default_global::<Dispatcher>();
     // 合并窗口内的请求、正在打开的窗口，稍后都会有窗口出现。
     if d.flush_scheduled || d.opening > 0 {
+        return;
+    }
+    // 密码还在后台保存（可能在等钥匙串授权）：稍后再看。这期间本进程仍是主实例，
+    // 转发来的请求照常处理。
+    if crate::platform::passwords::saves_in_flight() {
+        if !std::mem::replace(&mut d.quit_retry_scheduled, true) {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                cx.update(|cx| {
+                    cx.default_global::<Dispatcher>().quit_retry_scheduled = false;
+                    quit_if_idle(cx);
+                });
+            })
+            .detach();
+        }
         return;
     }
     let pending = d.inbox.as_ref().map(|i| i.begin_shutdown()).unwrap_or_default();

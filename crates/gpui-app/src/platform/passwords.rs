@@ -152,7 +152,11 @@ impl Store<'_> {
         if let Some(dir) = self.index.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(&self.index, serde_json::to_string_pretty(idx)?)?;
+        // 先写临时文件再改名：写到一半被打断（进程退出、断电）时旧索引仍完整，
+        // 不会留下读不出来、被当成空列表的 passwords.json。
+        let tmp = self.index.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(idx)?)?;
+        fs::rename(&tmp, &self.index)?;
         Ok(())
     }
 
@@ -432,10 +436,31 @@ fn locked<R>(f: impl FnOnce(Store<'static>) -> R) -> R {
     f(default_store())
 }
 
+/// 正在后台保存的密码数。界面线程退出前要等它归零（见 `main.rs` 的 `quit_if_idle`），
+/// 否则 ask 窗口解压成功后随即关闭、进程退出，保存线程会被半路结束。
+static SAVES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 是否还有密码在后台保存。
+pub fn saves_in_flight() -> bool {
+    SAVES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// 在后台线程保存密码，`used` 时再标记刚刚成功使用。凭据库可能弹系统授权（macOS 钥匙串），
 /// 不能放在界面线程上等用户回答。
 pub fn save_in_background(password: String, used: bool) {
+    use std::sync::atomic::Ordering;
+    /// 线程结束（包括 panic）时把计数减回去。
+    struct InFlight;
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            SAVES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    // 在起线程之前计数，调用方随后关窗口时一定能看到。
+    SAVES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let guard = InFlight;
     let spawned = std::thread::Builder::new().name("save-password".into()).spawn(move || {
+        let _guard = guard;
         if let Err(e) = add(password.clone(), None) {
             eprintln!("保存密码失败：{e:#}");
         }
@@ -444,6 +469,7 @@ pub fn save_in_background(password: String, used: bool) {
         }
     });
     if let Err(e) = spawned {
+        // 闭包（连同 guard）已被丢弃，计数已减回。
         eprintln!("保存密码失败：{e}");
     }
 }
@@ -528,6 +554,19 @@ mod tests {
         // 与 Tauri 版同一算法：FNV-1a 64 的空串值即 offset basis。
         assert_eq!(fingerprint(""), "cbf29ce484222325");
         assert_ne!(fingerprint("a"), fingerprint("b"));
+    }
+
+    #[test]
+    fn index_is_replaced_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemVault::default();
+        let s = store(&dir, &vault);
+        s.add("one".into(), None).unwrap();
+        s.add("two".into(), Some("b".into())).unwrap();
+        // 写完不留临时文件，索引完整可读。
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(INDEX_FILE)]);
+        assert_eq!(s.list_meta().len(), 2);
     }
 
     #[test]
