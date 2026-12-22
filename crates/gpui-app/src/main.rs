@@ -154,7 +154,7 @@ pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
         app_id: Some("dev.vela.origami".into()),
         ..TitleBar::window_options()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    open_tracked_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = OrigamiWindow::new(window, cx);
             if !paths.is_empty() {
@@ -164,8 +164,7 @@ pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
         });
         cx.default_global::<Dispatcher>().main = Some((window.window_handle(), view.downgrade()));
         view
-    })
-    .detach_and_log_err(cx);
+    });
 }
 
 fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
@@ -184,7 +183,7 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
         app_id: Some("dev.vela.origami".into()),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    open_tracked_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             let mut view = MiniWindow::new(tasks, cx);
             view.observe_appearance(window, cx);
@@ -194,8 +193,7 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
         });
         cx.default_global::<Dispatcher>().mini = Some(view.downgrade());
         view
-    })
-    .detach_and_log_err(cx);
+    });
 }
 
 /// 快捷任务、ask 请求的合并时间窗。资源管理器多选后用右键菜单时，每个文件各起一个
@@ -210,6 +208,10 @@ struct Dispatcher {
     flush_scheduled: bool,
     main: Option<(AnyWindowHandle, WeakEntity<OrigamiWindow>)>,
     mini: Option<WeakEntity<MiniWindow>>,
+    /// 其他进程转发来的参数（单实例）。
+    inbox: Option<instance::Inbox>,
+    /// 已经请求打开、但还没出现在 `cx.windows()` 里的窗口数。
+    opening: usize,
 }
 
 impl Global for Dispatcher {}
@@ -304,6 +306,56 @@ fn flush_batch(cx: &mut App) {
     cx.activate(true);
 }
 
+/// 打开窗口并计入 [`Dispatcher::opening`]。`gpui_kit::open_window` 是异步的，窗口真正
+/// 建好之前 `cx.windows()` 里还没有它；这时另一个窗口关闭，不能当成“最后一个窗口”而退出。
+pub fn open_tracked_window<V: Render>(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) {
+    cx.default_global::<Dispatcher>().opening += 1;
+    let task = gpui_kit::open_window(options, cx, build);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = task.await;
+        cx.update(|cx| {
+            let d = cx.default_global::<Dispatcher>();
+            d.opening = d.opening.saturating_sub(1);
+            if let Err(e) = result {
+                eprintln!("打开窗口失败：{e:#}");
+                quit_if_idle(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// 处理其他进程转发来的参数。
+fn drain_inbox(cx: &mut App) {
+    let got = cx.default_global::<Dispatcher>().inbox.as_ref().map(|i| i.take()).unwrap_or_default();
+    got.iter().for_each(|args| dispatch(parse_args(args), cx));
+}
+
+/// 没有窗口、也没有待处理的请求时退出。
+///
+/// 退出前先让单实例停止应答，并把已应答但还没处理的转发参数取出来处理：次实例收到
+/// 应答就退出了，这些参数若随本进程一起丢掉，用户的操作就没了。
+fn quit_if_idle(cx: &mut App) {
+    if !cx.windows().is_empty() {
+        return;
+    }
+    let d = cx.default_global::<Dispatcher>();
+    // 合并窗口内的请求、正在打开的窗口，稍后都会有窗口出现。
+    if d.flush_scheduled || d.opening > 0 {
+        return;
+    }
+    let pending = d.inbox.as_ref().map(|i| i.begin_shutdown()).unwrap_or_default();
+    if pending.is_empty() {
+        cx.quit();
+        return;
+    }
+    pending.iter().for_each(|args| dispatch(parse_args(args), cx));
+}
+
 /// 打开请求：主窗口已在就交给它并提到前面，否则新开一个。
 fn open_in_main(paths: Vec<PathBuf>, cx: &mut App) {
     if let Some((handle, view)) = cx.default_global::<Dispatcher>().main.clone() {
@@ -331,9 +383,9 @@ fn main() {
     main_window::init_local_offset();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 已有实例在运行：把参数交给它，本进程直接退出。
-    let forwarded = match instance::acquire(&args) {
+    let inbox = match instance::acquire(&args) {
         instance::Role::Forwarded => return,
-        instance::Role::Primary(rx) => rx,
+        instance::Role::Primary(inbox) => inbox,
     };
     let launch = parse_args(&args);
     gpui_kit::application()
@@ -343,26 +395,17 @@ fn main() {
             shell::actions::init(cx);
             // 读设置并应用语言 / 主题 / 字体 / 缩放。
             settings::AppSettings::init(cx);
-            // 最后一个窗口关闭后退出（Windows 上 GPUI 默认不会自己退出）。
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
+            cx.default_global::<Dispatcher>().inbox = Some(inbox);
+            // 何时退出由 `quit_if_idle` 决定：GPUI 默认在非 macOS 上最后一个窗口关闭就立即退出，
+            // 不管还有没有已应答的转发、合并中的请求或正在打开的窗口。
+            cx.set_quit_mode(QuitMode::Explicit);
+            cx.on_window_closed(|cx, _| quit_if_idle(cx)).detach();
             dispatch(launch, cx);
             cx.activate(true);
             // 其他进程转发来的参数（单实例）。
             cx.spawn(async move |cx: &mut AsyncApp| loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                let mut got = Vec::new();
-                while let Ok(args) = forwarded.try_recv() {
-                    got.push(args);
-                }
-                if got.is_empty() {
-                    continue;
-                }
-                cx.update(|cx| got.iter().for_each(|args| dispatch(parse_args(args), cx)));
+                cx.update(drain_inbox);
             })
             .detach();
         });

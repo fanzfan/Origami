@@ -6,6 +6,11 @@
 //! 命令行参数（相对路径先转成绝对路径）连同令牌发给主实例后直接退出。
 //!
 //! 主实例在后台线程里收参数，经 channel 交给界面线程（见 `main.rs` 的 `Dispatcher`）。
+//!
+//! 退出时有一段空档：监听线程已经应答（次实例随即退出），界面线程却还没取走参数。
+//! 所以主实例准备退出时先调 [`Inbox::begin_shutdown`]：之后监听线程不再应答，次实例
+//! 会继续重试，等本进程退出、文件锁释放后自己成为主实例；在这之前已经应答过的参数
+//! 由 `begin_shutdown` 交回，界面线程处理完才退出。
 
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +19,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 次实例等主实例写出端口文件、接受连接的最长时间。
@@ -30,9 +36,36 @@ struct Message {
 
 pub enum Role {
     /// 本进程是主实例；收到的转发参数从这里取。
-    Primary(Receiver<Vec<String>>),
+    Primary(Inbox),
     /// 参数已转交给正在运行的主实例，本进程应直接退出。
     Forwarded,
+}
+
+/// 主实例收转发参数的入口。
+pub struct Inbox {
+    rx: Receiver<Vec<String>>,
+    /// 为 true 时监听线程不再接收、不再应答。监听线程在“发进 channel”的整个过程中持有这把锁，
+    /// 所以 `begin_shutdown` 拿到锁后，已经应答过的参数一定都在 channel 里。
+    closing: Arc<Mutex<bool>>,
+}
+
+impl Inbox {
+    /// 取走目前收到的全部参数。
+    pub fn take(&self) -> Vec<Vec<String>> {
+        self.rx.try_iter().collect()
+    }
+
+    /// 准备退出：从此不再应答新的转发，并交回已应答但还没取走的参数。返回非空时撤销
+    /// 退出状态（调用方要先处理这些参数，不能退出）。
+    pub fn begin_shutdown(&self) -> Vec<Vec<String>> {
+        let mut closing = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        *closing = true;
+        let pending = self.take();
+        if !pending.is_empty() {
+            *closing = false;
+        }
+        pending
+    }
 }
 
 fn lock_path() -> PathBuf {
@@ -76,23 +109,31 @@ pub fn acquire(args: &[String]) -> Role {
         Ok(f) => f,
         Err(_) => return standalone(),
     };
-    match lock.try_lock() {
-        Ok(()) => serve(lock),
-        Err(fs::TryLockError::WouldBlock) => {
-            if forward(&absolutize(args)) {
-                Role::Forwarded
-            } else {
-                standalone()
-            }
+    let args = absolutize(args);
+    allow_foreground();
+    // 主实例可能刚拿到锁还没写端口文件、端口文件是上次遗留的，或者主实例正在退出
+    // （不再应答，退出后锁释放）。所以在超时内交替尝试“转发”和“自己拿锁”。
+    let deadline = Instant::now() + FORWARD_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return serve(lock),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(_)) => return standalone(),
         }
-        Err(fs::TryLockError::Error(_)) => standalone(),
+        if try_forward(&args).is_some() {
+            return Role::Forwarded;
+        }
+        if Instant::now() >= deadline {
+            return standalone();
+        }
+        std::thread::sleep(Duration::from_millis(60));
     }
 }
 
 /// 不做单实例：返回一个永远收不到消息的 channel。
 fn standalone() -> Role {
     let (_tx, rx) = mpsc::channel();
-    Role::Primary(rx)
+    Role::Primary(Inbox { rx, closing: Arc::new(Mutex::new(false)) })
 }
 
 fn serve(lock: File) -> Role {
@@ -113,6 +154,8 @@ fn serve(lock: File) -> Role {
     // 锁随进程存活；进程退出时系统释放。
     std::mem::forget(lock);
     let (tx, rx) = mpsc::channel();
+    let closing = Arc::new(Mutex::new(false));
+    let gate = closing.clone();
     std::thread::Builder::new()
         .name("single-instance".into())
         .spawn(move || {
@@ -127,36 +170,34 @@ fn serve(lock: File) -> Role {
                 if msg.token != token {
                     continue;
                 }
-                if tx.send(msg.args).is_err() {
-                    break;
+                {
+                    let closing = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    // 正在退出：不应答，次实例会重试并在本进程退出后接管。
+                    if *closing {
+                        continue;
+                    }
+                    if tx.send(msg.args).is_err() {
+                        break;
+                    }
                 }
                 // 应答：次实例据此确认参数确实交到了 Origami 主实例手里。
                 let _ = stream.write_all(ACK);
             }
         })
         .ok();
-    Role::Primary(rx)
+    Role::Primary(Inbox { rx, closing })
 }
 
-/// 把参数交给主实例。主实例可能刚拿到锁、还没写端口文件，或者读到的是上次
-/// 遗留的旧文件，所以在超时内反复重试。
-fn forward(args: &[String]) -> bool {
-    // 本进程是用户刚触发的前台进程；把前台权限让出去，主实例才能把窗口提到最前。
+/// 本进程是用户刚触发的前台进程；把前台权限让出去，主实例才能把窗口提到最前。
+fn allow_foreground() {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    let deadline = Instant::now() + FORWARD_TIMEOUT;
-    while Instant::now() < deadline {
-        if try_forward(args).is_some() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
-    false
 }
 
+/// 把参数交给主实例，收到应答才算成功。
 fn try_forward(args: &[String]) -> Option<()> {
     let text = fs::read_to_string(port_path()).ok()?;
     let (port, token) = text.trim().split_once(' ')?;
@@ -174,7 +215,21 @@ fn try_forward(args: &[String]) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{absolutize, random_token};
+    use super::{absolutize, random_token, Inbox};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    #[test]
+    fn shutdown_returns_acked_args_and_reopens() {
+        let (tx, rx) = mpsc::channel();
+        let inbox = Inbox { rx, closing: Arc::new(Mutex::new(false)) };
+        tx.send(vec!["--compress=zip".into(), "b.txt".into()]).unwrap();
+        // 已应答、还没取走的参数要交回，并撤销退出状态。
+        assert_eq!(inbox.begin_shutdown().len(), 1);
+        assert!(!*inbox.closing.lock().unwrap());
+        // 没有待处理的参数：进入退出状态，监听线程从此不再应答。
+        assert!(inbox.begin_shutdown().is_empty());
+        assert!(*inbox.closing.lock().unwrap());
+    }
 
     #[test]
     fn tokens_differ_and_paths_become_absolute() {

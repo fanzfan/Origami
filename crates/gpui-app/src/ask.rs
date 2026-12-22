@@ -483,8 +483,7 @@ pub fn open_ask_window(task: AskTask, cx: &mut App) {
         app_id: Some("dev.vela.origami".into()),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| AskWindow::new(task, window, cx)))
-        .detach_and_log_err(cx);
+    crate::open_tracked_window(options, cx, move |window, cx| cx.new(|cx| AskWindow::new(task, window, cx)));
 }
 
 #[cfg(test)]
