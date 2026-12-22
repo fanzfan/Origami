@@ -1,664 +1,1069 @@
-//! 主窗口：打开归档、浏览条目、解压（全部 / 所选 / 智能到同目录）、测试、压缩。
+//! 主窗口（Tauri 版 `App.tsx`）：自绘标题栏、三种视图（欢迎页 / 文件系统 / 归档浏览）
+//! 之间的切换，以及所有业务流程——打开（含密码重试、换编码）、解压、压缩、增删、
+//! 测试、预览、外部打开、拖入、最近打开。长任务显示模态进度层，结果用 toast 提示。
 //!
-//! 对应 Tauri 版的 `App` + `Browser`，但这是初版：条目以平铺列表显示（不分目录层级），
-//! 没有编辑、预览、设置和密码库。
+//! 视图只发 `AppAction`，这里统一调引擎、管任务和密码。
 
-use crate::i18n::t;
-use crate::jobs::{self, human_size, Job, JobError, JobKind};
+use crate::dialogs;
+use crate::i18n::{explain_error, tr, tr_count, tr_with};
+use crate::jobs::{self, Job, JobError, JobKind};
+use crate::model::{AppAction, LoadedArchive, ToastKind};
+use crate::settings::AppSettings;
+use crate::shell::actions::OpenSettings;
+use crate::shell::assets::LOGO;
+use crate::shell::progress::{render_task_card, TaskCard, Tone};
+use crate::theme::palette;
+use crate::toast;
+use crate::views::browser::ArchiveBrowser;
+use crate::views::explorer::FileExplorer;
+use crate::views::welcome::Welcome;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::progress::Progress as ProgressBar;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use origami_core::ArchiveInfo;
-use std::collections::BTreeSet;
+use origami_core::Ctx;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 已打开的归档。
-struct Loaded {
-    path: PathBuf,
-    info: ArchiveInfo,
-    /// 打开或解压时用过的、确认有效的密码。
-    password: Option<String>,
-}
-
-/// 状态栏消息。
-enum Status {
-    Info(String),
-    Done { text: String, reveal: Option<PathBuf> },
-    Error(String),
-}
-
-/// 需要密码时，输入后要重做的操作。
-#[derive(Clone)]
-enum Retry {
-    Open(PathBuf),
-    Extract { dest: PathBuf, entries: Vec<String>, smart: bool },
-    OpenEntry(String),
-    Test,
-}
-
-/// 任务完成后的收尾方式。
-#[derive(Clone)]
-enum After {
-    ShowExtracted,
-    OpenFile(PathBuf),
-    ShowCreated(PathBuf),
-    TestPassed,
+/// 正在运行、显示在进度层里的任务。
+struct ActiveJob {
+    job: Job,
+    /// 进度层标题（“正在解压…”等）。
+    title: String,
+    icon: IconName,
 }
 
 pub struct OrigamiWindow {
-    loaded: Option<Loaded>,
-    loading: Option<PathBuf>,
-    /// 等待密码时要重做的操作；Some 时显示密码输入栏。
-    password_for: Option<Retry>,
-    password_wrong: bool,
-    /// 密码栏刚出现，下一次渲染时把焦点放进输入框。
-    focus_password: bool,
-    password_input: Entity<InputState>,
-    selected: BTreeSet<usize>,
-    job: Option<Job>,
-    status: Option<Status>,
-    _subscriptions: Vec<Subscription>,
+    focus: FocusHandle,
+    welcome: Entity<Welcome>,
+    /// 文件系统视图；首次浏览时创建，之后保留（关闭归档后回到原目录）。
+    explorer: Option<Entity<FileExplorer>>,
+    /// 没有打开归档时是否显示文件系统视图（对应 Tauri 版 `fsListing != null`）。
+    in_explorer: bool,
+    browser: Option<Entity<ArchiveBrowser>>,
+    /// 当前打开的归档（路径、列表、有效密码、编码）。
+    archive: Option<LoadedArchive>,
+    /// 文件名编码，换归档时沿用（同 Tauri 版）。
+    encoding: String,
+    /// 正在读取归档列表。
+    loading: bool,
+    /// 归档内当前目录（拖入添加文件的目标）。
+    archive_cwd: String,
+    /// 有外部文件正拖过窗口。
+    drag_over: bool,
+    job: Option<ActiveJob>,
+    /// 上次设置到系统的窗口标题。
+    window_title: String,
+    /// 上次施加的窗口材质参数（材质、透明度、主题、深浅），变化时才重新施加。
+    material_key: Option<(String, u8, String, bool)>,
+    browser_sub: Option<Subscription>,
+    /// 下一次渲染时把焦点交给文件浏览列表（进入 / 回到文件浏览时；有些入口拿不到 `window`）。
+    focus_explorer: bool,
+    _subs: Vec<Subscription>,
 }
 
 impl OrigamiWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let password_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(t("pw.placeholder"))
-        });
-        let sub = cx.subscribe_in(&password_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.submit_password(window, cx);
-            }
-        });
-        Self {
-            loaded: None,
-            loading: None,
-            password_for: None,
-            password_wrong: false,
-            focus_password: false,
-            password_input,
-            selected: BTreeSet::new(),
+        let welcome = cx.new(Welcome::new);
+        let mut subs = vec![
+            cx.subscribe_in(&welcome, window, |this, _, action: &AppAction, window, cx| {
+                this.handle_action(action.clone(), window, cx)
+            }),
+            // 设置变化（材质、主题等）时重新施加窗口材质。
+            cx.observe_global_in::<AppSettings>(window, |this, window, cx| this.sync_material(window, cx)),
+            // 系统深浅色变化：设置为“跟随系统”时重新应用主题，并同步材质色调。
+            cx.observe_window_appearance(window, |this, window, cx| {
+                crate::theme::on_system_appearance_changed(cx);
+                this.sync_material(window, cx);
+            }),
+        ];
+        subs.shrink_to_fit();
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            focus,
+            welcome,
+            explorer: None,
+            in_explorer: false,
+            browser: None,
+            archive: None,
+            encoding: "auto".into(),
+            loading: false,
+            archive_cwd: String::new(),
+            drag_over: false,
             job: None,
-            status: None,
-            _subscriptions: vec![sub],
+            window_title: String::new(),
+            material_key: None,
+            browser_sub: None,
+            focus_explorer: false,
+            _subs: subs,
+        };
+        this.sync_material(window, cx);
+        this
+    }
+
+    // ---------------- 视图事件 ----------------
+
+    fn handle_action(&mut self, action: AppAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            AppAction::PickArchive => self.pick_archive(window, cx),
+            AppAction::OpenArchive(p) => self.open_archive(p, None, None, window, cx),
+            AppAction::PickCompressFiles => self.pick_sources(false, window, cx),
+            AppAction::PickCompressFolder => self.pick_sources(true, window, cx),
+            AppAction::BrowseFs(path) => self.browse(path, window, cx),
+            AppAction::OpenFile(p) => cx.open_with_system(&p),
+            AppAction::Compress(paths) => self.open_create(paths, window, cx),
+            AppAction::Extract(entries) => self.open_extract(entries, window, cx),
+            AppAction::Test => self.run_test(None, window, cx),
+            AppAction::Preview(entry) => {
+                if let Some(a) = &self.archive {
+                    crate::views::preview::open_preview(
+                        a.path.clone(),
+                        entry,
+                        a.password.clone(),
+                        a.encoding.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AppAction::OpenEntryExternal(entry) => self.open_external(entry, None, window, cx),
+            AppAction::AddFiles { dir } => self.pick_files_to_add(dir, window, cx),
+            AppAction::Remove(entries) => self.run_remove(entries, window, cx),
+            AppAction::EncodingChanged(enc) => self.reopen_with_encoding(enc, window, cx),
+            AppAction::NavigateFs(path) => {
+                // 路径栏里手输的可能是文件：归档就打开，普通文件则进入它所在的目录。
+                let p = PathBuf::from(&path);
+                if !path.is_empty() && p.is_file() {
+                    if jobs::is_archive_name(&p) || origami_core::detect_format(&p).is_ok() {
+                        self.open_archive(p, None, None, window, cx);
+                    } else {
+                        let parent = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                        self.close_archive(cx);
+                        self.browse(Some(parent), window, cx);
+                    }
+                    return;
+                }
+                self.close_archive(cx);
+                self.browse(Some(path), window, cx);
+            }
+            AppAction::CwdChanged(cwd) => self.archive_cwd = cwd,
+            AppAction::Toast(kind, text) => toast::push(window, cx, kind, text),
         }
     }
 
-    // ---------------- 打开 ----------------
+    fn toast(&self, kind: ToastKind, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        toast::push(window, cx, kind, text);
+    }
 
-    pub fn open_path(&mut self, path: PathBuf, password: Option<String>, cx: &mut Context<Self>) {
-        self.loading = Some(path.clone());
-        self.status = None;
-        self.password_for = None;
-        cx.notify();
-        let task = cx.background_executor().spawn({
-            let path = path.clone();
-            let password = password.clone();
-            async move {
-                origami_core::detect_format(&path)?;
-                origami_core::list::list(&path, &jobs::list_opts(password))
-            }
+    // ---------------- 打开 / 关闭 ----------------
+
+    fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading = loading;
+        self.welcome.update(cx, |w, cx| {
+            w.loading = loading;
+            cx.notify();
         });
-        cx.spawn(async move |this, cx| {
+        if let Some(b) = &self.browser {
+            b.update(cx, |b, cx| b.set_loading(loading, cx));
+        }
+        cx.notify();
+    }
+
+    /// 打开归档。`encoding` 为 None 时沿用当前编码。需要密码时弹出输入框并重试。
+    pub fn open_archive(
+        &mut self,
+        path: PathBuf,
+        password: Option<String>,
+        encoding: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enc = encoding.unwrap_or_else(|| self.encoding.clone());
+        self.set_loading(true, cx);
+        let task = cx.background_executor().spawn({
+            let (path, password, enc) = (path.clone(), password.clone(), enc.clone());
+            async move { origami_core::list::list(&path, &jobs::list_opts_with(password, &enc)) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.loading = None;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.set_loading(false, cx);
                 match result {
-                    Ok(mut info) => {
-                        // 按路径排序，目录与其内容相邻（初版不做树形视图）。
-                        info.entries.sort_by(|a, b| a.path.cmp(&b.path));
-                        this.loaded = Some(Loaded { path, info, password });
-                        this.selected.clear();
-                        this.password_wrong = false;
-                    }
+                    Ok(info) => this.show_archive(path, password, enc, info, window, cx),
                     Err(e) => match JobError::from_engine(e) {
                         JobError::PasswordRequired => {
-                            this.password_wrong = password.is_some();
-                            this.password_for = Some(Retry::Open(path));
-                            this.focus_password = true;
+                            let weak = cx.entity().downgrade();
+                            dialogs::password_prompt::open(
+                                move |pw, window, cx| {
+                                    let (path, enc) = (path.clone(), enc.clone());
+                                    let _ = weak.update(cx, |this, cx| match pw {
+                                        Some(pw) => this.open_archive(path, Some(pw), Some(enc), window, cx),
+                                        None => this.toast(
+                                            ToastKind::Info,
+                                            tr("app.info.encryptedOpenCancelled"),
+                                            window,
+                                            cx,
+                                        ),
+                                    });
+                                },
+                                window,
+                                cx,
+                            );
                         }
-                        other => {
-                            this.status = Some(Status::Error(format!(
-                                "{}{}",
-                                t("status.failed"),
-                                other.message()
-                            )));
-                        }
+                        other => this.toast(
+                            ToastKind::Error,
+                            tr_with("app.error.open", &[("message", explain_error(&other.token()))]),
+                            window,
+                            cx,
+                        ),
                     },
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
-    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+    fn show_archive(
+        &mut self,
+        path: PathBuf,
+        password: Option<String>,
+        encoding: String,
+        info: origami_core::ArchiveInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let password = info.used_password.clone().or(password);
+        let loaded = LoadedArchive { path: path.clone(), info, password, encoding: encoding.clone() };
+        self.encoding = encoding;
+        let same_archive = self.archive.as_ref().is_some_and(|a| a.path == path);
+        self.archive = Some(loaded.clone());
+        // 同一个归档重新读取（增删条目、换编码）：沿用浏览视图，保留目录、排序和搜索。
+        if let (true, Some(browser)) = (same_archive, self.browser.clone()) {
+            browser.update(cx, |b, cx| b.replace_archive(loaded, cx));
+            self.archive_cwd = browser.read(cx).cwd();
+            cx.notify();
+            return;
+        }
+        self.archive_cwd.clear();
+        // 换了归档才重建浏览视图。
+        let browser = cx.new(|cx| ArchiveBrowser::new(loaded, window, cx));
+        self.browser_sub = Some(cx.subscribe_in(&browser, window, |this, _, action: &AppAction, window, cx| {
+            this.handle_action(action.clone(), window, cx)
+        }));
+        self.browser = Some(browser);
+        AppSettings::update(cx, |s| s.push_recent(path));
+        cx.notify();
+    }
+
+    fn reopen_with_encoding(&mut self, enc: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.encoding = enc.clone();
+        if let Some(a) = &self.archive {
+            let (path, pw) = (a.path.clone(), a.password.clone());
+            self.open_archive(path, pw, Some(enc), window, cx);
+        }
+    }
+
+    /// 重新读取当前归档（增删条目后）。
+    fn reload_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = &self.archive {
+            let (path, pw, enc) = (a.path.clone(), a.password.clone(), a.encoding.clone());
+            self.open_archive(path, pw, Some(enc), window, cx);
+        }
+    }
+
+    fn close_archive(&mut self, cx: &mut Context<Self>) {
+        self.archive = None;
+        self.browser = None;
+        self.browser_sub = None;
+        self.archive_cwd.clear();
+        self.focus_explorer = self.in_explorer;
+        cx.notify();
+    }
+
+    /// 进入 / 切换文件系统视图：None = 主目录，Some("") = 此电脑。
+    fn browse(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let explorer = match &self.explorer {
+            Some(e) => e.clone(),
+            None => {
+                let e = cx.new(|cx| FileExplorer::new(window, cx));
+                let sub = cx.subscribe_in(&e, window, |this, _, action: &AppAction, window, cx| {
+                    this.handle_action(action.clone(), window, cx)
+                });
+                self._subs.push(sub);
+                self.explorer = Some(e.clone());
+                e
+            }
+        };
+        explorer.update(cx, |e, cx| e.navigate(path, cx));
+        self.in_explorer = true;
+        self.focus_explorer = true;
+        cx.notify();
+    }
+
+    fn go_home(&mut self, cx: &mut Context<Self>) {
+        self.in_explorer = false;
+        cx.notify();
+    }
+
+    /// 单个归档 → 打开；其他（普通文件 / 文件夹 / 多个文件）→ 新建压缩包。
+    /// 扩展名看不出时按内容再确认一次（同 Tauri 版 `openOrCompress`）。
+    pub fn open_or_compress(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        // 单实例转发来的打开请求可能在任务进行中到达，不能把正在处理的归档换掉。
+        if self.busy() {
+            toast::push(window, cx, ToastKind::Info, tr("gpui.app.busy"));
+            return;
+        }
+        if paths.len() == 1 {
+            let p = paths[0].clone();
+            if jobs::is_archive_name(&p) {
+                self.open_archive(p, None, None, window, cx);
+                return;
+            }
+            let probe = cx.background_executor().spawn({
+                let p = p.clone();
+                async move { p.is_file() && origami_core::detect_format(&p).is_ok() }
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let is_archive = probe.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if is_archive {
+                        this.open_archive(p, None, None, window, cx);
+                    } else {
+                        this.open_create(paths, window, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.open_create(paths, window, cx);
+    }
+
+    // ---------------- 文件选择 ----------------
+
+    fn pick_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(t("prompt.pick_archive").into()),
+            prompt: Some(tr("welcome.openArchive").into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(p) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| this.open_path(p, None, cx));
+                    let _ = this.update_in(cx, |this, window, cx| this.open_archive(p, None, None, window, cx));
                 }
             }
         })
         .detach();
     }
 
-    fn on_dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        let Some(first) = paths.paths().first().cloned() else { return };
-        if first.is_file() && origami_core::detect_format(&first).is_ok() {
-            self.open_path(first, None, cx);
-        } else {
-            self.status = Some(Status::Error(t("status.not_archive").into()));
-            cx.notify();
-        }
-    }
-
-    // ---------------- 解压 / 测试 ----------------
-
-    fn busy(&self) -> bool {
-        self.job.is_some() || self.loading.is_some()
-    }
-
-    fn prompt_extract(&mut self, only_selected: bool, cx: &mut Context<Self>) {
-        let Some(loaded) = &self.loaded else { return };
-        let entries = if only_selected { self.selected_paths() } else { Vec::new() };
-        let _ = loaded;
+    fn pick_sources(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(t("prompt.pick_dest").into()),
+            files: !folder,
+            directories: folder,
+            multiple: !folder,
+            prompt: None,
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(dest) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        // 选目标目录时尊重用户选择，不再自动套一层文件夹。
-                        this.run(Retry::Extract { dest, entries, smart: false }, cx)
-                    });
+                if !paths.is_empty() {
+                    let _ = this.update_in(cx, |this, window, cx| this.open_create(paths, window, cx));
                 }
             }
         })
         .detach();
     }
 
-    fn extract_here(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = &self.loaded else { return };
-        let dest = jobs::quick_extract_dest(&loaded.path, "smart");
-        self.run(Retry::Extract { dest, entries: Vec::new(), smart: true }, cx);
-    }
-
-    fn selected_paths(&self) -> Vec<String> {
-        let Some(loaded) = &self.loaded else { return Vec::new() };
-        self.selected
-            .iter()
-            .filter_map(|&i| loaded.info.entries.get(i))
-            .map(|e| e.path.clone())
-            .collect()
-    }
-
-    /// 执行一个需要归档（和可能需要密码）的操作。
-    fn run(&mut self, op: Retry, cx: &mut Context<Self>) {
-        if let Retry::Open(path) = op {
-            let pw = self.loaded.as_ref().and_then(|l| l.password.clone());
-            self.open_path(path, pw, cx);
+    fn pick_files_to_add(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.archive.is_none() {
             return;
         }
-        let Some(loaded) = &self.loaded else { return };
-        let path = loaded.path.clone();
-        let password = loaded.password.clone();
-        let subject = file_name(&path);
-        let (job, after) = match op.clone() {
-            Retry::Extract { dest, entries, smart } => {
-                let job = jobs::spawn(JobKind::Extract, subject, move |ctx| {
-                    origami_core::extract::extract(ctx, &path, &dest, &jobs::extract_opts(password, entries, smart))
-                });
-                (job, After::ShowExtracted)
-            }
-            Retry::OpenEntry(entry) => {
-                let Some(rel) = origami_core::sanitize_rel_path(&entry) else { return };
-                let dest = temp_dir_for_preview();
-                let target = dest.join(&rel);
-                let job = jobs::spawn(JobKind::Extract, subject, move |ctx| {
-                    origami_core::extract::extract(ctx, &path, &dest, &jobs::extract_opts(password, vec![entry], false))
-                });
-                (job, After::OpenFile(target))
-            }
-            Retry::Test => {
-                let job = jobs::spawn(JobKind::Test, subject, move |ctx| {
-                    origami_core::extract::test_archive(ctx, &path, "gpui", password, origami_core::LazyPasswords::none())
-                        .map(|_| String::new())
-                });
-                (job, After::TestPassed)
-            }
-            Retry::Open(_) => unreachable!(),
-        };
-        self.watch(job, after, Some(op), cx);
-    }
-
-    fn prompt_compress(&mut self, folders: bool, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: !folders,
-            directories: folders,
+            files: true,
+            directories: false,
             multiple: true,
-            prompt: Some(t("prompt.pick_sources").into()),
+            prompt: Some(tr("app.dialog.addFiles").into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.compress(paths, "zip", cx));
+                if !paths.is_empty() {
+                    let _ = this.update_in(cx, |this, window, cx| this.add_sources(paths, dir, window, cx));
+                }
             }
         })
         .detach();
     }
 
-    pub fn compress(&mut self, sources: Vec<PathBuf>, format: &str, cx: &mut Context<Self>) {
-        let Some(ext) = jobs::ext_for_format(format) else { return };
-        let Some(dest) = jobs::default_create_dest(&sources, ext) else { return };
-        let subject = file_name(&dest);
-        let dest2 = dest.clone();
-        let job = jobs::spawn(JobKind::Compress, subject, move |ctx| {
-            jobs::run_create(ctx, &dest2, &sources, ext)
-        });
-        self.watch(job, After::ShowCreated(dest), None, cx);
+    // ---------------- 任务 ----------------
+
+    fn busy(&self) -> bool {
+        self.job.is_some()
     }
 
-    /// 记录任务并定时刷新进度，结束后按 `after` 收尾。
-    fn watch(&mut self, job: Job, after: After, retry: Option<Retry>, cx: &mut Context<Self>) {
-        self.job = Some(job.clone());
-        self.status = None;
+    /// 启动一个后台任务并显示进度层；结束后关掉进度层再调 `on_done`。
+    fn start_job(
+        &mut self,
+        kind: JobKind,
+        title_key: &str,
+        work: impl FnOnce(&Ctx) -> origami_core::Result<String> + Send + 'static,
+        on_done: impl FnOnce(&mut Self, Result<String, JobError>, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 进度层只挡鼠标，快捷键（如 Delete）仍可能在任务进行中再起一个任务；
+        // 同时只允许一个，否则第一个结束时会把第二个的进度层和取消按钮一起清掉。
+        if self.busy() {
+            return;
+        }
+        let subject = self.archive.as_ref().map(|a| file_name(&a.path)).unwrap_or_default();
+        let job = jobs::spawn(kind, subject, work);
+        let icon = match kind {
+            JobKind::Extract => IconName::PackageOpen,
+            JobKind::Compress => IconName::Archive,
+            JobKind::Test => IconName::ShieldCheck,
+        };
+        self.job = Some(ActiveJob { job: job.clone(), title: tr(title_key), icon });
         cx.notify();
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(80)).await;
-            let result = job.snapshot().result;
-            let finished = result.is_some();
-            let alive = this
-                .update(cx, |this, cx| {
-                    if let Some(r) = result {
-                        this.job = None;
-                        this.finish(r, after.clone(), retry.clone(), cx);
-                    }
+            if let Some(result) = job.snapshot().result {
+                let _ = this.update_in(cx, move |this, window, cx| {
+                    this.job = None;
+                    on_done(this, result, window, cx);
                     cx.notify();
-                })
-                .is_ok();
-            if finished || !alive {
+                });
+                break;
+            }
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;
             }
         })
         .detach();
     }
 
-    fn finish(&mut self, r: Result<String, JobError>, after: After, retry: Option<Retry>, cx: &mut Context<Self>) {
-        match r {
-            Ok(out) => {
-                // 用户刚输入的密码确实有效（解压成功），记下供后续操作使用。
-                self.password_wrong = false;
-                match after {
-                    After::ShowExtracted => {
-                        let dir = PathBuf::from(&out);
-                        self.status = Some(Status::Done {
-                            text: format!("{} {}", t("status.extracted"), out),
-                            reveal: Some(dir),
-                        });
-                    }
-                    After::OpenFile(p) => cx.open_with_system(&p),
-                    After::ShowCreated(p) => {
-                        self.status = Some(Status::Done {
-                            text: format!("{} {}", t("status.created"), p.display()),
-                            reveal: Some(p),
-                        });
-                    }
-                    After::TestPassed => {
-                        self.status = Some(Status::Info(t("status.test_ok").into()));
+    fn open_extract(&mut self, entries: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        let weak = cx.entity().downgrade();
+        dialogs::extract::open(
+            a.path.clone(),
+            entries.len(),
+            move |dest, smart, window, cx| {
+                let entries = entries.clone();
+                let _ = weak.update(cx, |this, cx| this.run_extract(dest, smart, entries, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_extract(&mut self, dest: PathBuf, smart: bool, entries: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        let (path, password, encoding) = (a.path.clone(), a.password.clone(), a.encoding.clone());
+        let open_after = AppSettings::get(cx).open_after_extract;
+        let retry = (dest.clone(), entries.clone());
+        self.start_job(
+            JobKind::Extract,
+            "app.status.extracting",
+            move |ctx| {
+                let opts = jobs::extract_opts_with(password.clone(), &encoding, entries, smart);
+                let r = origami_core::extract::extract(ctx, &path, &dest, &opts);
+                // 用户输入的密码解压成功：存进密码库，下次自动尝试（同 Tauri 版）。
+                if r.is_ok() {
+                    if let Some(pw) = &password {
+                        crate::platform::passwords::save_in_background(pw.clone(), true);
                     }
                 }
-            }
-            Err(JobError::PasswordRequired) if retry.is_some() => {
-                self.password_wrong = self.loaded.as_ref().is_some_and(|l| l.password.is_some());
-                if let Some(l) = &mut self.loaded {
-                    l.password = None;
+                r
+            },
+            move |this, result, window, cx| match result {
+                Ok(out) => {
+                    this.toast(ToastKind::Ok, tr("app.success.extracted"), window, cx);
+                    if open_after && !out.is_empty() {
+                        cx.open_with_system(Path::new(&out));
+                    }
                 }
-                self.password_for = retry;
-                self.focus_password = true;
-            }
-            Err(JobError::Cancelled) => self.status = Some(Status::Info(t("status.cancelled").into())),
-            Err(e) => self.status = Some(Status::Error(format!("{}{}", t("status.failed"), e.message()))),
+                Err(JobError::PasswordRequired) => {
+                    let (dest, entries) = retry;
+                    this.ask_password(window, cx, move |this, pw, window, cx| {
+                        if let Some(a) = &mut this.archive {
+                            a.password = Some(pw);
+                        }
+                        this.run_extract(dest.clone(), smart, entries.clone(), window, cx);
+                    });
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.extract", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 弹密码框；用户确认后回调 `on_password`（取消则什么也不做）。
+    fn ask_password(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_password: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let weak = cx.entity().downgrade();
+        let on_password = std::rc::Rc::new(on_password);
+        dialogs::password_prompt::open(
+            move |pw, window, cx| {
+                if let Some(pw) = pw {
+                    let f = on_password.clone();
+                    let _ = weak.update(cx, |this, cx| f(this, pw, window, cx));
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_create(&mut self, sources: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if sources.is_empty() {
+            return;
+        }
+        let level = AppSettings::get(cx).level;
+        let weak = cx.entity().downgrade();
+        dialogs::create::open(
+            sources.clone(),
+            level,
+            move |choice, window, cx| {
+                let sources = sources.clone();
+                let _ = weak.update(cx, |this, cx| this.run_create(sources, choice, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_create(
+        &mut self,
+        sources: Vec<PathBuf>,
+        choice: dialogs::create::CreateChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opts = origami_core::create::CreateOptions {
+            job_id: "gpui".into(),
+            format: choice.format.clone(),
+            level: choice.level,
+            threads: choice.threads as usize,
+            method: choice.method.clone(),
+            password: choice.password.clone().filter(|p| !p.is_empty()),
+            volume_size: choice.volume_size,
+            exclude_junk: AppSettings::get(cx).exclude_junk,
+        };
+        let dest = choice.dest.clone();
+        self.start_job(
+            JobKind::Compress,
+            "app.status.compressing",
+            move |ctx| jobs::run_create_with(ctx, &dest, &sources, &opts),
+            |this, result, window, cx| match result {
+                Ok(_) => {
+                    this.toast(ToastKind::Ok, tr("app.success.compressed"), window, cx);
+                    // 文件系统视图下刷新当前目录，让新建的压缩包立即出现。
+                    if this.in_explorer {
+                        if let Some(e) = &this.explorer {
+                            e.update(cx, |e, cx| e.refresh(cx));
+                        }
+                    }
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.compress", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 把真实路径添加进当前归档的 `dir` 目录。
+    fn add_sources(&mut self, sources: Vec<PathBuf>, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        // 把包自己拖进自己会无限套娃，直接剔除。
+        let list: Vec<String> =
+            sources.iter().filter(|s| **s != a.path).map(|s| s.to_string_lossy().to_string()).collect();
+        if list.is_empty() {
+            return;
+        }
+        let count = list.len() as u64;
+        let (path, password, encoding) = (a.path.clone(), a.password.clone(), a.encoding.clone());
+        self.start_job(
+            JobKind::Compress,
+            "app.status.adding",
+            move |ctx| {
+                origami_core::edit::add_files(ctx, &path, &list, &dir, &jobs::edit_opts(password, &encoding))
+                    .map(|_| String::new())
+            },
+            move |this, result, window, cx| match result {
+                Ok(_) => {
+                    this.toast(ToastKind::Ok, tr_count("app.success.added", count, &[]), window, cx);
+                    this.reload_archive(window, cx);
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.add", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_remove(&mut self, entries: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        if entries.is_empty() {
+            return;
+        }
+        let count = entries.len() as u64;
+        let (path, password, encoding) = (a.path.clone(), a.password.clone(), a.encoding.clone());
+        self.start_job(
+            JobKind::Compress,
+            "app.status.removing",
+            move |ctx| {
+                origami_core::edit::remove_entries(ctx, &path, &entries, &jobs::edit_opts(password, &encoding))
+                    .map(|_| String::new())
+            },
+            move |this, result, window, cx| match result {
+                Ok(_) => {
+                    this.toast(ToastKind::Ok, tr_count("app.success.removed", count, &[]), window, cx);
+                    this.reload_archive(window, cx);
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.remove", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run_test(&mut self, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        let path = a.path.clone();
+        let password = password.or_else(|| a.password.clone());
+        self.start_job(
+            JobKind::Test,
+            "app.status.verifying",
+            move |ctx| {
+                origami_core::extract::test_archive(ctx, &path, "gpui", password, jobs::lazy_passwords())
+                    .map(|_| String::new())
+            },
+            |this, result, window, cx| match result {
+                Ok(_) => this.toast(ToastKind::Ok, tr("app.success.verified"), window, cx),
+                Err(JobError::PasswordRequired) => {
+                    this.ask_password(window, cx, |this, pw, window, cx| {
+                        if let Some(a) = &mut this.archive {
+                            a.password = Some(pw.clone());
+                        }
+                        this.run_test(Some(pw), window, cx);
+                    });
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.verify", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 把单个条目解压到缓存目录，再用系统默认程序打开（同 Tauri 版 `extract_entry_to_temp`）。
+    /// 解压单个条目到缓存目录再交给系统默认程序（同 Tauri 版 `extract_entry_to_temp`）。
+    /// 走 `start_job`：有进度层和取消，任务进行中不会再起第二个（连点两次不会并行解到同一目录）。
+    fn open_external(&mut self, entry: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        let path = a.path.clone();
+        let password = password.or_else(|| a.password.clone());
+        let encoding = a.encoding.clone();
+        let retry_entry = entry.clone();
+        self.start_job(
+            JobKind::Extract,
+            "app.status.extracting",
+            move |ctx| {
+                extract_entry_to_temp(ctx, &path, &entry, password, &encoding).map(|p| p.to_string_lossy().into_owned())
+            },
+            move |this, result, window, cx| match result {
+                Ok(file) => cx.open_with_system(Path::new(&file)),
+                Err(JobError::PasswordRequired) => {
+                    this.ask_password(window, cx, move |this, pw, window, cx| {
+                        if let Some(a) = &mut this.archive {
+                            a.password = Some(pw.clone());
+                        }
+                        this.open_external(retry_entry.clone(), Some(pw), window, cx);
+                    });
+                }
+                Err(JobError::Cancelled) => {}
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.open", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(j) = &self.job {
+            j.job.cancel();
         }
         cx.notify();
     }
 
-    fn submit_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pw = self.password_input.read(cx).value().to_string();
-        if pw.is_empty() {
+    // ---------------- 拖放 ----------------
+
+    /// 拖入时是否添加到当前归档：已打开可编辑格式、且不是分卷。
+    fn add_on_drop(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|a| jobs::is_editable_format(&a.info.format) && a.info.volumes.is_none())
+    }
+
+    fn set_drag_over(&mut self, over: bool, cx: &mut Context<Self>) {
+        if self.drag_over != over {
+            self.drag_over = over;
+            self.welcome.update(cx, |w, cx| {
+                w.drag_over = over;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    fn handle_drop(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_drag_over(false, cx);
+        if paths.is_empty() || self.busy() || self.loading {
             return;
         }
-        let Some(op) = self.password_for.take() else { return };
-        self.password_input.update(cx, |s, cx| s.set_value("", window, cx));
-        match op {
-            Retry::Open(path) => self.open_path(path, Some(pw), cx),
-            other => {
-                if let Some(l) = &mut self.loaded {
-                    l.password = Some(pw);
-                }
-                self.run(other, cx);
-            }
+        if self.add_on_drop() {
+            let dir = self.archive_cwd.clone();
+            self.add_sources(paths, dir, window, cx);
+        } else {
+            self.open_or_compress(paths, window, cx);
         }
+    }
+
+    // ---------------- 窗口材质 ----------------
+
+    fn sync_material(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = AppSettings::get(cx).clone();
+        let key = (s.material.clone(), s.acrylic_opacity, s.theme.clone(), palette(cx).dark);
+        if self.material_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.material_key = Some(key);
+        // 背景外观与可调透明度的亚克力都由平台模块处理。
+        crate::platform::material::apply(&s, window, cx);
+        cx.notify();
+    }
+
+    /// 窗口底色的不透明度：材质生效时留一层 88% 的底色（同 Tauri 版 `.app` 的 CSS），否则不透明。
+    /// 亚克力的色调透明度已由平台模块施加在窗口上，这里不再叠加。
+    fn surface_alpha(cx: &App) -> f32 {
+        crate::platform::material::root_background_alpha(AppSettings::get(cx))
     }
 
     // ---------------- 渲染 ----------------
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has = self.loaded.is_some();
-        let busy = self.busy();
-        h_flex()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("open")
-                    .primary()
-                    .small()
-                    .label(t("toolbar.open"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
-            )
-            .child(
-                Button::new("extract-here")
-                    .small()
-                    .label(t("toolbar.extract_here"))
-                    .disabled(!has || busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.extract_here(cx))),
-            )
-            .child(
-                Button::new("extract-all")
-                    .small()
-                    .label(t("toolbar.extract_all"))
-                    .disabled(!has || busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_extract(false, cx))),
-            )
-            .child(
-                Button::new("extract-selected")
-                    .small()
-                    .label(t("toolbar.extract_selected"))
-                    .disabled(!has || busy || self.selected.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_extract(true, cx))),
-            )
-            .child(
-                Button::new("test")
-                    .small()
-                    .label(t("toolbar.test"))
-                    .disabled(!has || busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.run(Retry::Test, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("compress-files")
-                    .small()
-                    .label(t("toolbar.compress_files"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_compress(false, cx))),
-            )
-            .child(
-                Button::new("compress-folder")
-                    .small()
-                    .label(t("toolbar.compress_folder"))
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_compress(true, cx))),
-            )
-    }
-
-    fn render_header(&self, loaded: &Loaded, cx: &mut Context<Self>) -> impl IntoElement {
-        let info = &loaded.info;
-        let mut meta = format!(
-            "{} · {} {} · {} / {}",
-            info.format.to_uppercase(),
-            info.entries.len(),
-            t("header.entries"),
-            human_size(info.total_size),
-            human_size(info.total_compressed),
-        );
-        if info.has_encrypted {
-            meta.push_str(" · ");
-            meta.push_str(t("header.encrypted"));
+    fn title(&self, cx: &App) -> String {
+        if let Some(a) = &self.archive {
+            return format!("{} — {}", file_name(&a.path), a.info.format);
         }
-        if !self.selected.is_empty() {
-            meta.push_str(&format!(" · {} {}", self.selected.len(), t("status.selected")));
+        if self.in_explorer {
+            if let Some(e) = &self.explorer {
+                let p = e.read(cx).current_path();
+                return if p.is_empty() { tr("app.title.thisComputer") } else { p };
+            }
         }
-        let missing = info
-            .volumes
-            .as_ref()
-            .filter(|v| !v.missing.is_empty())
-            .map(|v| format!("{}{}", t("header.missing_volumes"), v.missing.join(", ")));
-        v_flex()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(file_name(&loaded.path)))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(meta))
-            .children(missing.map(|m| div().text_sm().text_color(cx.theme().danger).child(m)))
+        "Origami".into()
     }
 
-    fn render_password_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.password_wrong { t("pw.wrong") } else { t("pw.title") };
-        h_flex()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .bg(cx.theme().muted)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(div().text_sm().child(title))
-            .child(div().w(px(280.)).child(Input::new(&self.password_input).small()))
+    fn render_title_bar(&self, title: String, alpha: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        // 标题栏本身透明：底色由根节点画（含右上角光晕），有材质时同样透出材质。
+        let _ = alpha;
+        TitleBar::new()
+            .h(crate::style::TITLE_BAR_HEIGHT)
+            .bg(p.bg.opacity(0.0))
+            .border_color(p.border.opacity(0.5))
             .child(
-                Button::new("pw-ok")
-                    .primary()
-                    .small()
-                    .label(t("pw.ok"))
-                    .on_click(cx.listener(|this, _, window, cx| this.submit_password(window, cx))),
-            )
-    }
-
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.loaded.as_ref().map_or(0, |l| l.info.entries.len());
-        let header = h_flex()
-            .px_3()
-            .py_1()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(div().flex_1().child(t("col.name")))
-            .child(div().w(px(100.)).text_right().child(t("col.size")))
-            .child(div().w(px(100.)).text_right().child(t("col.packed")))
-            .child(div().w(px(150.)).pl_4().child(t("col.modified")));
-        v_flex().flex_1().min_h_0().child(header).child(
-            uniform_list(
-                "entries",
-                count,
-                cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                    let Some(loaded) = &this.loaded else { return Vec::new() };
-                    let theme = cx.theme();
-                    let (sel_bg, hover_bg, muted) = (theme.primary.opacity(0.14), theme.muted, theme.muted_foreground);
-                    range
-                        .filter_map(|i| loaded.info.entries.get(i).map(|e| (i, e)))
-                        .map(|(i, e)| {
-                            let selected = this.selected.contains(&i);
-                            let name = if e.is_dir { format!("{}/", e.path.trim_end_matches('/')) } else { e.path.clone() };
-                            let lock = if e.encrypted { " 🔒" } else { "" };
-                            let is_dir = e.is_dir;
-                            let path = e.path.clone();
-                            h_flex()
-                                .id(("entry", i))
-                                .w_full()
-                                .px_3()
-                                .h(px(26.))
-                                .text_sm()
-                                .when(selected, |d| d.bg(sel_bg))
-                                .hover(|s| s.bg(hover_bg))
-                                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                    if ev.click_count() >= 2 && !is_dir && !this.busy() {
-                                        this.run(Retry::OpenEntry(path.clone()), cx);
-                                        return;
-                                    }
-                                    let m = ev.modifiers();
-                                    if !(m.control || m.platform) {
-                                        let was = this.selected.contains(&i) && this.selected.len() == 1;
-                                        this.selected.clear();
-                                        if was {
-                                            cx.notify();
-                                            return;
-                                        }
-                                    }
-                                    if !this.selected.remove(&i) {
-                                        this.selected.insert(i);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("{name}{lock}")))
-                                .child(div().w(px(100.)).text_right().text_color(muted).child(if is_dir { String::new() } else { human_size(e.size) }))
-                                .child(div().w(px(100.)).text_right().text_color(muted).child(if is_dir { String::new() } else { human_size(e.compressed) }))
-                                .child(div().w(px(150.)).pl_4().text_color(muted).child(e.mtime.map(format_time).unwrap_or_default()))
-                        })
-                        .collect()
-                }),
-            )
-            .flex_1(),
-        )
-    }
-
-    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if let Some(p) = &self.loading {
-            format!("{} {}", t("status.loading"), file_name(p))
-        } else {
-            t("empty.title").to_string()
-        };
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child(t("empty.hint")))
-    }
-
-    fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if let Some(job) = &self.job {
-            let snap = job.snapshot();
-            let verb = match job.kind {
-                JobKind::Extract => t("status.extracting"),
-                JobKind::Compress => t("status.compressing"),
-                JobKind::Test => t("status.testing"),
-            };
-            let cancelling = job.is_cancelling();
-            return Some(
-                v_flex()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().text_sm().child(format!("{verb} {} · {:.0}%", job.subject, snap.percent())))
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("cancel-job")
-                                    .small()
-                                    .label(t("btn.cancel"))
-                                    .disabled(cancelling)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(j) = &this.job {
-                                            j.cancel();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(ProgressBar::new("job-progress").value(snap.percent()))
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_2()
+                    .pr_2()
+                    .child(img(LOGO).size(px(25.)).rounded(px(7.)).flex_none())
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(snap.file),
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(title),
                     )
+                    .child(self.render_title_actions(cx)),
+            )
+    }
+
+    /// 标题栏右侧的按钮组。
+    ///
+    /// TitleBar 把整条标题栏标成拖动区；Windows 的命中测试只要鼠标下有拖动区就返回
+    /// HTCAPTION，按下会进入系统移动循环并吞掉松开，按钮永远收不到点击。
+    /// 这里用 `occlude` 遮挡住下面的拖动区，按钮所在位置就不再被当作标题栏。
+    fn render_title_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings_tip = if cfg!(target_os = "macos") {
+            tr("app.title.settingsShortcutMac")
+        } else {
+            tr("app.title.settingsShortcutOther")
+        };
+        // Button 渲染时会用自身尺寸覆盖图标尺寸（图标 = 按钮边长 × 0.75），直接给 Icon
+        // 设尺寸不生效；这里按目标图标尺寸反推按钮边长：20px 图标对应约 27px 见方的按钮。
+        const ICON: f32 = 20.;
+        let tool = |id: &'static str, icon: IconName, tip: String| {
+            Button::new(id).ghost().icon(Icon::new(icon)).with_size(px(ICON / 0.75)).tooltip(tip)
+        };
+        h_flex()
+            .id("title-actions")
+            .occlude()
+            .flex_none()
+            .h_full()
+            .items_center()
+            .gap_1()
+            .when(self.archive.is_some(), |d| {
+                d.child(
+                    Button::new("close-archive")
+                        .ghost()
+                        .icon(Icon::new(IconName::X))
+                        .label(tr("app.title.closeArchive"))
+                        .disabled(self.busy())
+                        .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
+                )
+            })
+            .when(self.archive.is_none() && self.in_explorer, |d| {
+                d.child(
+                    Button::new("go-home")
+                        .ghost()
+                        .icon(Icon::new(IconName::House))
+                        .label(tr("app.title.home"))
+                        .tooltip(tr("app.title.returnHome"))
+                        .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
+                )
+            })
+            .child(
+                tool("shell-integration", IconName::SquareMenu, tr("app.title.shellIntegration"))
+                    .on_click(|_, window, cx| dialogs::shell_integration::open(window, cx)),
+            )
+            .child(
+                tool("file-assoc", IconName::Link, tr("app.title.fileAssociations"))
+                    .on_click(|_, window, cx| dialogs::file_assoc::open(window, cx)),
+            )
+            .child(
+                tool("password-manager", IconName::KeyRound, tr("app.title.passwordManager"))
+                    .on_click(|_, window, cx| dialogs::password_manager::open(window, cx)),
+            )
+            .child(
+                tool("settings", IconName::Settings, settings_tip)
+                    .on_click(|_, window, cx| dialogs::settings_dialog::open(window, cx)),
+            )
+    }
+
+    fn render_drop_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let adding = self.add_on_drop();
+        let text = if adding {
+            let name = self.archive.as_ref().map(|a| file_name(&a.path)).unwrap_or_default();
+            tr_with("app.drop.addTo", &[("name", name)])
+        } else {
+            tr("app.drop.compress")
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(22.))
+            .bg(p.accent_soft.opacity(0.55))
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .max_w(relative(0.8))
+                    .py(px(26.))
+                    .px(px(34.))
+                    .rounded(px(15.))
+                    .border_2()
+                    .border_dashed()
+                    .border_color(p.accent)
+                    .bg(p.bg_elev)
+                    .shadow(crate::style::overlay_shadow(&p))
+                    .text_color(p.accent_text)
+                    .child(Icon::new(if adding { IconName::Plus } else { IconName::FolderArchive }).with_size(px(30.)))
+                    .child(div().text_center().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(text)),
+            )
+    }
+
+    fn render_progress(&self, job: &ActiveJob, cx: &mut Context<Self>) -> impl IntoElement {
+        let cancelling = job.job.is_cancelling();
+        let card = TaskCard {
+            id: "job-progress".into(),
+            icon: job.icon,
+            tone: Tone::Running,
+            eyebrow: tr("task.execute"),
+            title: job.title.clone(),
+            fraction: None,
+            detail: String::new(),
+            file: String::new(),
+            button: Some(
+                Button::new("cancel-job")
+                    .small()
+                    .label(tr("common.cancel"))
+                    .disabled(cancelling)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
                     .into_any_element(),
-            );
+            ),
         }
-        let status = self.status.as_ref()?;
-        let bar = h_flex().gap_2().px_3().py_2().border_t_1().border_color(cx.theme().border).text_sm();
-        Some(match status {
-            Status::Info(s) => bar.child(s.clone()).into_any_element(),
-            Status::Error(s) => bar
-                .child(div().flex_1().text_color(cx.theme().danger).child(s.clone()))
-                .into_any_element(),
-            Status::Done { text, reveal } => bar
-                .child(div().flex_1().overflow_hidden().text_ellipsis().whitespace_nowrap().child(text.clone()))
-                .children(reveal.clone().map(|p| {
-                    Button::new("reveal")
-                        .small()
-                        .label(t("btn.reveal"))
-                        .on_click(move |_, _, cx| cx.reveal_path(&p))
-                }))
-                .into_any_element(),
-        })
+        .with_snapshot(&job.job.snapshot());
+        div()
+            .id("progress-layer")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .bg(cx.theme().overlay)
+            .occlude()
+            .child(render_task_card(card, cx).w(px(480.)).max_w_full())
+    }
+}
+
+impl Focusable for OrigamiWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
 impl Render for OrigamiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_password) {
-            self.password_input.update(cx, |s, cx| s.focus(window, cx));
+        // 拖放已在别处结束（拖出窗口、取消）时收起拖入提示。
+        if self.drag_over && !cx.has_active_drag() {
+            self.drag_over = false;
+            self.welcome.update(cx, |w, _| w.drag_over = false);
         }
-        let body = if let Some(loaded) = &self.loaded {
-            v_flex()
-                .flex_1()
-                .min_h_0()
-                .child(self.render_header(loaded, cx))
-                .child(self.render_list(cx))
-                .into_any_element()
+        let title = self.title(cx);
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title.clone();
+        }
+        let p = palette(cx);
+        let alpha = Self::surface_alpha(cx);
+        // 文件浏览的快捷键（Backspace、Enter、全选）要求列表有焦点。
+        if std::mem::take(&mut self.focus_explorer) && self.browser.is_none() && self.in_explorer {
+            if let Some(e) = &self.explorer {
+                e.focus_handle(cx).focus(window, cx);
+            }
+        }
+
+        let body: AnyElement = if let Some(b) = &self.browser {
+            b.clone().into_any_element()
+        } else if self.in_explorer {
+            match &self.explorer {
+                Some(e) => e.clone().into_any_element(),
+                None => self.welcome.clone().into_any_element(),
+            }
         } else {
-            self.render_empty(cx).into_any_element()
+            self.welcome.clone().into_any_element()
         };
+        // 欢迎页自带拖放区，这里的拖入提示只覆盖归档 / 文件系统视图。
+        let show_drop = self.drag_over && (self.archive.is_some() || self.in_explorer);
+
         v_flex()
             .id("origami-root")
+            .key_context("OrigamiWindow")
+            .track_focus(&self.focus)
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.on_dropped(paths, cx)))
-            .child(self.render_toolbar(cx))
-            .children(self.password_for.is_some().then(|| self.render_password_bar(cx)))
-            .child(body)
-            .children(self.render_status(cx))
+            .relative()
+            .bg(p.bg.opacity(alpha))
+            .text_color(p.text)
+            .font_family(cx.theme().font_family.clone())
+            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| dialogs::settings_dialog::open(window, cx)))
+            .on_drag_move(cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| this.set_drag_over(true, cx)))
+            .on_file_drop_exit(cx.listener(|this, _: &FileDropEvent, _, cx| this.set_drag_over(false, cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_drop(paths.paths().to_vec(), window, cx)
+            }))
+            .child(crate::style::corner_glow(&p))
+            .child(self.render_title_bar(title, alpha, cx))
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .when(show_drop, |d| d.child(self.render_drop_overlay(cx)))
+            .when_some(self.job.as_ref(), |d, job| d.child(self.render_progress(job, cx)))
     }
 }
+
+// ---------------- 工具函数 ----------------
 
 pub fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// 双击条目时的临时解压目录（每次新建，互不覆盖）。
-fn temp_dir_for_preview() -> PathBuf {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    std::env::temp_dir()
-        .join("origami-gpui")
-        .join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+/// 单个条目解压到 `cache_dir()/open/<哈希>/` 并返回完整路径（同 Tauri 版 `extract_entry_to_temp`）。
+fn extract_entry_to_temp(
+    ctx: &Ctx,
+    archive: &Path,
+    entry: &str,
+    password: Option<String>,
+    encoding: &str,
+) -> origami_core::Result<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let missing = || origami_core::Error::Other(anyhow::anyhow!("{entry}"));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    archive.hash(&mut h);
+    entry.hash(&mut h);
+    let dest = crate::paths::cache_dir().join("open").join(format!("{:016x}", h.finish()));
+    std::fs::create_dir_all(&dest).map_err(|e| origami_core::Error::Other(e.into()))?;
+    let opts = jobs::extract_opts_with(password, encoding, vec![entry.to_string()], false);
+    origami_core::extract::extract(ctx, archive, &dest, &opts)?;
+    let out = dest.join(origami_core::sanitize_rel_path(entry).ok_or_else(missing)?);
+    if out.exists() {
+        Ok(out)
+    } else {
+        Err(missing())
+    }
 }
 
 /// 本机时区相对 UTC 的偏移（秒）。须在启动其他线程之前调用一次（Linux 上
@@ -670,21 +1075,14 @@ pub fn init_local_offset() {
 
 static LOCAL_OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
 
-/// Unix 时间戳 → 本地时间 "YYYY-MM-DD HH:MM"。
-fn format_time(ts: i64) -> String {
-    let ts = ts + LOCAL_OFFSET.get().copied().unwrap_or(0);
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let (h, m) = (secs / 3600, secs % 3600 / 60);
-    // 公历换算（Howard Hinnant 的 civil_from_days）。
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(mo <= 2);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+/// 某一时刻的本地时区偏移。能按日期取（含夏令时）就按日期取；macOS / Linux 上进程已多线程时
+/// `time` 拒绝读取，退回启动时（单线程阶段）由 [`init_local_offset`] 取到的偏移。
+pub fn local_offset_at(ts: i64) -> time::UtcOffset {
+    time::OffsetDateTime::from_unix_timestamp(ts)
+        .ok()
+        .and_then(|utc| time::UtcOffset::local_offset_at(utc).ok())
+        .unwrap_or_else(|| {
+            let secs = LOCAL_OFFSET.get().copied().unwrap_or(0);
+            time::UtcOffset::from_whole_seconds(secs as i32).unwrap_or(time::UtcOffset::UTC)
+        })
 }
