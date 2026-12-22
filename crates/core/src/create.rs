@@ -1,3 +1,4 @@
+use crate::Error;
 use super::extract::{CountingReader, Ctx, Progress, Tracker};
 use anyhow::Context;
 use std::fs::File;
@@ -147,22 +148,21 @@ mod tests {
         create_zip_parallel_with_budget, raw_copy_reader, worker_threads, CreateOptions,
         SourceFile, Tracker, ZipSpool, ZipSpoolReader, MAX_WORKER_THREADS, ZIP_PAR_MAX,
     };
-    use crate::archive::extract::Ctx;
+    use crate::{CancelToken, Ctx, NoProgress};
     use std::io::{Cursor, Read, Seek, Write};
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     struct CancelAfterRead<R> {
         inner: R,
-        cancel: Arc<AtomicBool>,
+        cancel: CancelToken,
     }
 
     impl<R: Read> Read for CancelAfterRead<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let n = self.inner.read(buf)?;
             if n > 0 {
-                self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.cancel.cancel();
             }
             Ok(n)
         }
@@ -243,12 +243,8 @@ mod tests {
 
     #[test]
     fn zip_parallel_late_cancel_during_raw_copy_keeps_cancelled_error() {
-        let app = tauri::test::mock_app();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ctx = Ctx {
-            app: app.handle(),
-            cancel: cancel.clone(),
-        };
+        let cancel = CancelToken::new();
+        let ctx = Ctx::new(Arc::new(NoProgress), cancel.clone());
         let payload = incompressible_bytes(128 * 1024, 0x72ab_8c4d);
         let tracker = Tracker::new(&ctx, "zip-late-cancel", payload.len() as u64);
         tracker.add(payload.len() as u64).unwrap();
@@ -266,16 +262,12 @@ mod tests {
         };
         let error = raw_copy_reader(&tracker, &mut output_zip, late_cancel).unwrap_err();
         assert!(format!("{error:#}").contains("CANCELLED"), "got {error:#}");
+        assert!(crate::Error::classify(error).is_cancelled());
     }
 
     #[test]
     fn zip_parallel_budget_spills_expanding_entries_and_roundtrips() {
-        let app = tauri::test::mock_app();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let ctx = Ctx {
-            app: app.handle(),
-            cancel,
-        };
+        let ctx = Ctx::silent();
         let tracker = Tracker::new(&ctx, "zip-budget-test", 1024 * 1024);
         let tmp = tempfile::tempdir().unwrap();
         let payloads = [
@@ -316,11 +308,7 @@ mod tests {
 
     #[test]
     fn zip_parallel_worker_error_cleans_partial_archive_and_joins_peers() {
-        let app = tauri::test::mock_app();
-        let ctx = Ctx {
-            app: app.handle(),
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
+        let ctx = Ctx::silent();
         let tracker = Tracker::new(&ctx, "zip-worker-error", 8);
         let tmp = tempfile::tempdir().unwrap();
         let valid = tmp.path().join("valid.txt");
@@ -343,11 +331,7 @@ mod tests {
 
     #[test]
     fn zip_parallel_main_error_releases_waiting_worker_and_cleans_output() {
-        let app = tauri::test::mock_app();
-        let ctx = Ctx {
-            app: app.handle(),
-            cancel: Arc::new(AtomicBool::new(false)),
-        };
+        let ctx = Ctx::silent();
         let tracker = Tracker::new(&ctx, "zip-main-error", 8);
         let tmp = tempfile::tempdir().unwrap();
         let valid = tmp.path().join("valid.txt");
@@ -374,12 +358,9 @@ mod tests {
 
     #[test]
     fn zip_parallel_cancellation_releases_workers_and_cleans_output() {
-        let app = tauri::test::mock_app();
-        let cancel = Arc::new(AtomicBool::new(true));
-        let ctx = Ctx {
-            app: app.handle(),
-            cancel,
-        };
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let ctx = Ctx::new(Arc::new(NoProgress), cancel);
         let tracker = Tracker::new(&ctx, "zip-cancel", 8);
         let tmp = tempfile::tempdir().unwrap();
         let source_path = tmp.path().join("cancel.txt");
@@ -391,11 +372,21 @@ mod tests {
             .unwrap_err();
         assert!(!dest.exists(), "cancelled ZIP output should be removed");
         assert!(error.to_string().contains("CANCELLED"), "got {error}");
+        assert!(crate::Error::classify(error).is_cancelled());
     }
 }
 
 pub fn create(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
+    dest: &Path,
+    sources: &[String],
+    opts: &CreateOptions,
+) -> crate::Result<String> {
+    create_inner(ctx, dest, sources, opts).map_err(Error::classify)
+}
+
+fn create_inner(
+    ctx: &Ctx,
     dest: &Path,
     sources: &[String],
     opts: &CreateOptions,
@@ -421,18 +412,14 @@ pub fn create(
     Ok(result)
 }
 
-fn ctx_emit_done(ctx: &Ctx<impl tauri::Runtime>, job_id: &str) {
-    use tauri::Emitter;
-    let _ = ctx.app.emit(
-        "job-progress",
-        &Progress {
-            job_id: job_id.to_string(),
-            current: 1,
-            total: 1,
-            file: String::new(),
-            done: true,
-        },
-    );
+fn ctx_emit_done(ctx: &Ctx, job_id: &str) {
+    ctx.report(&Progress {
+        job_id: job_id.to_string(),
+        current: 1,
+        total: 1,
+        file: String::new(),
+        done: true,
+    });
 }
 
 // ---------------- ZIP ----------------
@@ -480,8 +467,8 @@ fn zip_options(
     o
 }
 
-fn create_zip<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_zip(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -494,8 +481,8 @@ fn create_zip<R: tauri::Runtime>(
     create_zip_parallel(t, dest, files, opts, threads)
 }
 
-pub(crate) fn zip_write_file_streamed<R: tauri::Runtime, W: Write + std::io::Seek>(
-    t: &Arc<Tracker<R>>,
+pub(crate) fn zip_write_file_streamed<W: Write + std::io::Seek>(
+    t: &Arc<Tracker>,
     w: &mut zip::ZipWriter<W>,
     f: &SourceFile,
     opts: &CreateOptions,
@@ -530,8 +517,8 @@ pub(crate) fn zip_write_file_streamed<R: tauri::Runtime, W: Write + std::io::See
     Ok(())
 }
 
-fn create_zip_serial<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_zip_serial(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -548,8 +535,8 @@ fn create_zip_serial<R: tauri::Runtime>(
 
 /// 并行压缩：工作线程把小文件各自压成内存中的单条目 zip，主线程用
 /// raw_copy_file 合并（无需重新压缩）；目录/符号链接/大文件由主线程串行写。
-fn create_zip_parallel<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_zip_parallel(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -558,8 +545,8 @@ fn create_zip_parallel<R: tauri::Runtime>(
     create_zip_parallel_with_budget(t, dest, files, opts, threads, ZIP_PAR_MEMORY_BUDGET)
 }
 
-fn create_zip_parallel_with_budget<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_zip_parallel_with_budget(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -665,8 +652,8 @@ fn create_zip_parallel_with_budget<R: tauri::Runtime>(
     finish_result
 }
 
-fn compress_zip_entry<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn compress_zip_entry(
+    t: &Arc<Tracker>,
     f: &SourceFile,
     opts: &CreateOptions,
     memory_limit: usize,
@@ -685,8 +672,8 @@ fn compress_zip_entry<R: tauri::Runtime>(
     Ok(zw.finish()?)
 }
 
-fn raw_copy_spool<R: tauri::Runtime, W: Write + std::io::Seek>(
-    t: &Arc<Tracker<R>>,
+fn raw_copy_spool<W: Write + std::io::Seek>(
+    t: &Arc<Tracker>,
     w: &mut zip::ZipWriter<W>,
     spool: ZipSpool,
 ) -> anyhow::Result<()> {
@@ -696,8 +683,8 @@ fn raw_copy_spool<R: tauri::Runtime, W: Write + std::io::Seek>(
     }
 }
 
-fn raw_copy_reader<T: tauri::Runtime, W: Write + std::io::Seek, R: Read + std::io::Seek>(
-    t: &Arc<Tracker<T>>,
+fn raw_copy_reader<W: Write + std::io::Seek, R: Read + std::io::Seek>(
+    t: &Arc<Tracker>,
     w: &mut zip::ZipWriter<W>,
     reader: R,
 ) -> anyhow::Result<()> {
@@ -715,33 +702,33 @@ fn raw_copy_reader<T: tauri::Runtime, W: Write + std::io::Seek, R: Read + std::i
 }
 
 /// ZIP 合并阶段只检查取消，不重复累计已经由源文件读取器统计过的进度。
-struct CancelCheckingReader<Rd, T: tauri::Runtime> {
+struct CancelCheckingReader<Rd> {
     inner: Rd,
-    tracker: Arc<Tracker<T>>,
+    tracker: Arc<Tracker>,
 }
 
-impl<Rd: Read, T: tauri::Runtime> Read for CancelCheckingReader<Rd, T> {
+impl<Rd: Read> Read for CancelCheckingReader<Rd> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.tracker
             .check()
-            .map_err(|_| std::io::Error::other("CANCELLED"))?;
+            .map_err(|_| Error::Cancelled.into_io())?;
         let n = self.inner.read(buf)?;
         self.tracker
             .check()
-            .map_err(|_| std::io::Error::other("CANCELLED"))?;
+            .map_err(|_| Error::Cancelled.into_io())?;
         Ok(n)
     }
 }
 
-impl<Rd: std::io::Seek, T: tauri::Runtime> std::io::Seek for CancelCheckingReader<Rd, T> {
+impl<Rd: std::io::Seek> std::io::Seek for CancelCheckingReader<Rd> {
     fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
         self.tracker
             .check()
-            .map_err(|_| std::io::Error::other("CANCELLED"))?;
+            .map_err(|_| Error::Cancelled.into_io())?;
         let position = self.inner.seek(from)?;
         self.tracker
             .check()
-            .map_err(|_| std::io::Error::other("CANCELLED"))?;
+            .map_err(|_| Error::Cancelled.into_io())?;
         Ok(position)
     }
 }
@@ -956,8 +943,8 @@ fn file_mtime_zip(p: &Path) -> Option<zip::DateTime> {
 
 // ---------------- 7Z ----------------
 
-fn create_7z<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_7z(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -1015,8 +1002,8 @@ fn create_7z<R: tauri::Runtime>(
 
 // ---------------- TAR family ----------------
 
-fn create_tar<R: tauri::Runtime>(
-    t: &Arc<Tracker<R>>,
+fn create_tar(
+    t: &Arc<Tracker>,
     dest: &Path,
     files: &[SourceFile],
     opts: &CreateOptions,
@@ -1105,7 +1092,7 @@ fn remove_stale_parts(dest: &Path, from: u32) {
 }
 
 fn split_volumes(
-    ctx: &Ctx<impl tauri::Runtime>,
+    ctx: &Ctx,
     dest: &Path,
     job_id: &str,
     size: u64,

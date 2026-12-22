@@ -61,8 +61,9 @@ src/
   api.ts                  Tauri command wrappers
   settings.ts             Persisted settings
 
+crates/core/              Archive engine (no Tauri): detection, listing, extraction, creation, editing, preview
+
 src-tauri/src/
-  archive/                Archive detection, listing, extraction, creation, editing, and preview
   cli.rs                  Command-line and deep-link action parsing
   services.rs             macOS Finder Quick Action
   winmenu.rs              Windows classic right-click menu

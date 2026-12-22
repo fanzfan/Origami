@@ -1,9 +1,22 @@
+//! Origami 的归档引擎：格式识别、列表、解压、压缩、编辑、预览与分卷处理。
+//!
+//! 不依赖任何 UI 框架。长任务通过 [`Ctx`] 接收进度接收方（[`ProgressSink`]）与
+//! 取消令牌（[`CancelToken`]）；公开函数返回 [`Error`]，调用方按变体分流。
+
 pub mod create;
 pub mod edit;
+pub mod encoding;
+pub mod error;
 pub mod extract;
 pub mod list;
+pub mod passwords;
 pub mod preview;
+pub mod progress;
 pub mod volume;
+
+pub use error::{Error, Result};
+pub use passwords::LazyPasswords;
+pub use progress::{CancelToken, Ctx, NoProgress, Progress, ProgressSink};
 
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
@@ -97,7 +110,11 @@ impl From<&volume::VolumeSet> for VolumeInfo {
     }
 }
 
-pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
+pub fn detect_format(path: &Path) -> Result<Format> {
+    detect_format_inner(path).map_err(Error::classify)
+}
+
+fn detect_format_inner(path: &Path) -> anyhow::Result<Format> {
     // 分卷按「逻辑名」判定格式：foo.7z.001 看的是 foo.7z。
     let logical = volume::logical_path(path);
     let name = logical

@@ -1,3 +1,4 @@
+use crate::Error;
 use super::volume;
 use super::{detect_format, Format};
 use crate::encoding::decode_name;
@@ -110,6 +111,17 @@ pub fn preview_entry(
     password: Option<String>,
     fallbacks: crate::passwords::LazyPasswords,
     encoding: &str,
+) -> crate::Result<Preview> {
+    preview_entry_inner(archive_path, entry_path, password, fallbacks, encoding)
+        .map_err(Error::classify)
+}
+
+fn preview_entry_inner(
+    archive_path: &Path,
+    entry_path: &str,
+    password: Option<String>,
+    fallbacks: crate::passwords::LazyPasswords,
+    encoding: &str,
 ) -> anyhow::Result<Preview> {
     let format = detect_format(archive_path)?;
     match format {
@@ -136,7 +148,7 @@ pub fn preview_entry(
                             break;
                         }
                     }
-                    let pw = found.ok_or_else(|| anyhow::anyhow!("PASSWORD_REQUIRED"))?;
+                    let pw = found.ok_or_else(|| anyhow::Error::from(Error::PasswordRequired))?;
                     zip.by_index_decrypt(i, pw.as_bytes())?
                 } else {
                     zip.by_index(i)?
@@ -197,7 +209,7 @@ pub fn preview_entry(
                         }
                         anyhow::bail!("条目不存在: {entry_path}");
                     }
-                    Err(e) => last = anyhow::anyhow!("PASSWORD_REQUIRED: {e}"),
+                    Err(e) => last = anyhow::anyhow!("{e}").context(Error::PasswordRequired),
                 }
             }
             Err(last)
@@ -289,7 +301,7 @@ pub fn preview_entry(
                             return Err(anyhow::anyhow!("RAR_VOLUME_REQUIRED"));
                         }
                         if matches!(e.code, Code::MissingPassword | Code::BadPassword) {
-                            last = anyhow::anyhow!("PASSWORD_REQUIRED");
+                            last = anyhow::Error::from(Error::PasswordRequired);
                             continue;
                         }
                         return Err(anyhow::anyhow!("读取失败: {:?}", e.code));

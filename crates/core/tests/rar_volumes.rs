@@ -1,10 +1,9 @@
-use origami_lib::archive::extract::{extract, Ctx, ExtractOptions};
-use origami_lib::archive::list::{list, ListOptions};
-use origami_lib::archive::preview::preview_entry;
-use origami_lib::passwords::LazyPasswords;
+use origami_core::extract::{extract, ExtractOptions};
+use origami_core::Ctx;
+use origami_core::list::{list, ListOptions};
+use origami_core::preview::preview_entry;
+use origami_core::LazyPasswords;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 // 官方 libarchive 的真实 RAR 原生分卷：一个 20111 字节的文件跨越三卷。
 // 来源与许可见 fixtures/rar/NOTICE.txt；测试不依赖网络或本机 RAR 命令行工具。
@@ -50,11 +49,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 #[test]
 fn native_rar_extracts_complete_content_from_every_volume() {
-    let app = tauri::test::mock_app();
-    let ctx = Ctx {
-        app: app.handle(),
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let ctx = Ctx::silent();
     for padded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         write_parts(dir.path(), &[1, 2, 3], padded);
@@ -98,7 +93,13 @@ fn native_rar_reports_missing_first_and_middle_volumes() {
     for (numbers, missing) in [(&[2, 3][..], 1), (&[1, 3][..], 2)] {
         let dir = tempfile::tempdir().unwrap();
         write_parts(dir.path(), numbers, false);
-        let error = list(&part_path(dir.path(), 3, false), &list_options()).unwrap_err().to_string();
+        let error = list(&part_path(dir.path(), 3, false), &list_options()).unwrap_err();
+        let expected = format!("sample.part{missing}.rar");
+        assert!(
+            matches!(&error, origami_core::Error::MissingVolumes(names) if names.contains(&expected)),
+            "{error}"
+        );
+        let error = error.to_string();
         assert!(error.contains("MISSING_VOLUMES"), "{error}");
         assert!(error.contains(&format!("sample.part{missing}.rar")), "{error}");
     }
@@ -113,11 +114,7 @@ fn native_rar_reports_missing_last_volume_without_partial_success() {
     let path = part_path(dir.path(), 2, false);
     let error = preview_entry(&path, ENTRY, None, LazyPasswords::none(), "auto").err().expect("缺末卷时预览必须失败").to_string();
     assert_eq!(error, "RAR_VOLUME_REQUIRED");
-    let app = tauri::test::mock_app();
-    let ctx = Ctx {
-        app: app.handle(),
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let ctx = Ctx::silent();
     let opts = ExtractOptions {
         job_id: "rar-missing-tail".into(),
         password: None,

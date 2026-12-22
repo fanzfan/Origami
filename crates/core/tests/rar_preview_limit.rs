@@ -1,5 +1,5 @@
-use origami_lib::archive::preview::preview_entry;
-use origami_lib::passwords::LazyPasswords;
+use origami_core::preview::preview_entry;
+use origami_core::LazyPasswords;
 use std::path::{Path, PathBuf};
 
 const PARTS: [&[u8]; 3] = [
