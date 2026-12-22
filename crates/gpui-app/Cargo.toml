@@ -1,0 +1,28 @@
+[package]
+name = "origami-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "Origami 的 GPUI 原生界面（初版）：打开、浏览、解压、压缩归档，复用 origami-core 引擎"
+publish = false
+
+# 独立工作区：GPUI 依赖树与 Tauri 应用分开锁定，互不影响。
+# origami-core 以路径依赖引入，引擎代码只有一份。
+[workspace]
+
+[[bin]]
+name = "origami-gpui"
+path = "src/main.rs"
+
+[dependencies]
+origami-core = { path = "../core" }
+gpui-kit = "1"
+sys-locale = "0.3"
+time = { version = "0.3", features = ["local-offset"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

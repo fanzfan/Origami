@@ -1,0 +1,124 @@
+# GPUI 原生版（crates/gpui-app）的 Windows 构建：编译、单元测试、冒烟测试，
+# 并把 origami-gpui.exe 和一张主窗口截图作为构建产物上传，供下载试用。
+name: GPUI Windows
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - ".github/workflows/gpui-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: crates/gpui-app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      # GPUI 0.3 需要较新的稳定版 Rust（用到 1.97 之后才稳定的标准库 API）。
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: crates/gpui-app -> target
+          key: gpui-windows
+
+      - name: 单元测试
+        run: cargo test --locked
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      # 用真实的 exe 走一遍快捷压缩 → 快捷解压，确认窗口能起来、引擎调用正常、任务结束后进程自己退出。
+      - name: 冒烟测试（快捷压缩与解压）
+        run: |
+          $exe = Resolve-Path target/release/origami-gpui.exe
+          $root = Join-Path $env:RUNNER_TEMP smoke
+          New-Item -ItemType Directory -Force "$root/src/sub" | Out-Null
+          1..30 | ForEach-Object { Set-Content -Encoding utf8 "$root/src/f$_.txt" "file $_ 内容" }
+          Set-Content -Encoding utf8 "$root/src/sub/中文名.txt" "你好"
+
+          function Run($argv) {
+            $p = Start-Process -FilePath $exe -ArgumentList $argv -PassThru
+            if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "超时：$argv" }
+            Write-Host "退出码 $($p.ExitCode)：$argv"
+          }
+
+          Run @('--compress=zip', "`"$root\src`"")
+          if (-not (Test-Path "$root/src.zip")) { throw "没有生成 src.zip" }
+
+          New-Item -ItemType Directory -Force "$root/out" | Out-Null
+          Copy-Item "$root/src.zip" "$root/out/src.zip"
+          Run @('--extract=folder', "`"$root\out\src.zip`"")
+
+          $a = Get-Content -Raw "$root/src/sub/中文名.txt"
+          $b = Get-Content -Raw "$root/out/src/src/sub/中文名.txt"
+          if ($a -ne $b) { throw "解压内容不一致" }
+          $n = (Get-ChildItem -Recurse -File "$root/out/src").Count
+          if ($n -ne 31) { throw "解压出 $n 个文件，应为 31" }
+          Write-Host "冒烟测试通过：压缩并解压 $n 个文件"
+
+      # 打开主窗口并截屏，确认界面在 Windows 上能正常绘制（含中文字体）。
+      - name: 主窗口截图
+        run: |
+          $exe = Resolve-Path target/release/origami-gpui.exe
+          $env:ORIGAMI_LANG = 'zh-CN'
+          $p = Start-Process -FilePath $exe -ArgumentList "`"$env:RUNNER_TEMP\smoke\src.zip`"" -PassThru
+          Start-Sleep -Seconds 10
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $bmp.Save("$pwd/dist/screenshot.png")
+          # 主窗口标题，以及截图的 base64（分行写进日志，不下载产物也能核对界面）。
+          $p.Refresh()
+          Write-Host "主窗口标题：$($p.MainWindowTitle)"
+          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/dist/screenshot.png"))
+          Write-Host "SCREENSHOT-BEGIN"
+          for ($i = 0; $i -lt $b64.Length; $i += 4000) { Write-Host ("SHOT:" + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i))) }
+          Write-Host "SCREENSHOT-END"
+          $alive = -not $p.HasExited
+          if ($alive) { $p.Kill() }
+          if (-not $alive) { throw "主窗口启动后就退出了，退出码 $($p.ExitCode)" }
+
+      - name: 打包
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/origami-gpui.exe dist/
+          @"
+          Origami（GPUI 原生版）Windows 初版
+          直接双击 origami-gpui.exe 运行，无需安装。也可以把归档拖到 exe 上打开。
+          命令行：
+            origami-gpui.exe 归档.zip                    打开归档
+            origami-gpui.exe --extract=smart 归档.zip     快捷解压（smart / here / folder）
+            origami-gpui.exe --compress=zip 文件或文件夹  快捷压缩（zip / 7z / tar / tar.gz / tar.bz2 / tar.xz / tar.zst）
+          界面语言跟随系统，可用环境变量 ORIGAMI_LANG=zh-CN 或 en-US 指定。
+          "@ | Set-Content -Encoding utf8 dist/README.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: origami-gpui-windows-x64
+          path: |
+            crates/gpui-app/dist/origami-gpui.exe
+            crates/gpui-app/dist/README.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: crates/gpui-app/dist/screenshot.png
+          if-no-files-found: ignore

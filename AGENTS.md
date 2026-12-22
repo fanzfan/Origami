@@ -9,6 +9,7 @@
 - `src/i18n/`：语言解析与中英文资源；`src/styles.css`：共用样式及平台、窗口差异。
 - `src-tauri/src/lib.rs`：命令注册、平台分派、任务与窗口生命周期，以及引擎的进度、取消和错误适配。
 - `crates/core/`（`origami-core`）：归档引擎，格式检测、列表、解压、创建、编辑、预览及分卷处理；不依赖 Tauri，在应用里以 `archive` 名称引用。它是 `src-tauri/Cargo.toml` 工作区的成员，`crates/core/tests/` 存放引擎集成测试。
+- `crates/gpui-app/`（`origami-gpui`）：GPUI 原生界面的初版，独立 Cargo 工作区，直接调用 `origami-core`；说明见其 `README.md`，Windows 构建由 `.github/workflows/gpui-windows.yml` 产出。
 - `src-tauri/src/` 下的平台模块负责文件关联、系统菜单、认证、凭据及窗口效果；`src-tauri/tests/` 存放应用层集成测试。
 - `src-tauri/tauri.conf.json`：应用、窗口与打包配置；`src-tauri/capabilities/default.json`：窗口和插件权限。
 - `finder-extension/`：macOS FinderSync 扩展；`windows-extension/`：Windows 11 顶层右键菜单及稀疏包，操作前阅读其 `README.md`。
