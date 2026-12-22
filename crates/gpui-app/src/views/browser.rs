@@ -156,14 +156,10 @@ impl ArchiveBrowser {
     /// 同一个归档重新读取后（增删条目、换编码）换上新列表，保留当前目录、排序、搜索和
     /// 仍然存在的选中项（同 Tauri 版 `key={archivePath}`，只在换归档时重建视图）。
     pub fn replace_archive(&mut self, archive: LoadedArchive, cx: &mut Context<Self>) {
-        let entries = &archive.info.entries;
-        let exists = |p: &str| {
-            let prefix = format!("{p}/");
-            entries.iter().any(|e| {
-                let norm = e.path.trim_end_matches('/');
-                norm == p || norm.starts_with(&prefix)
-            })
-        };
+        // 一次性收集所有条目路径及其各级上级目录；逐项全表扫描在大归档全选后换编码时
+        // 是“选中数 × 条目数”，会卡住界面。
+        let present = present_paths(archive.info.entries.iter().map(|e| e.path.as_str()));
+        let exists = |p: &str| present.contains(p);
         // 当前目录被删掉（或换编码后名字变了）就逐级回退到仍存在的上级。
         while !self.cwd.is_empty() && !exists(&self.cwd) {
             self.cwd = self.cwd.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default();
@@ -873,5 +869,33 @@ impl Render for ArchiveBrowser {
             .child(self.render_list(cx))
             .child(self.render_status(cx))
             .children(loading)
+    }
+}
+
+/// 条目路径（去掉末尾 `/`）及其全部上级目录，例如 `a/b/c.txt` → `a`、`a/b`、`a/b/c.txt`。
+fn present_paths<'a>(paths: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+    let mut set = HashSet::new();
+    for path in paths {
+        let mut p = path.trim_end_matches('/');
+        // 上级已经在集合里，说明更上层也都在了。
+        while !p.is_empty() && set.insert(p) {
+            p = p.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+        }
+    }
+    set
+}
+
+#[cfg(test)]
+mod present_paths_tests {
+    use super::present_paths;
+
+    #[test]
+    fn includes_every_ancestor() {
+        let set = present_paths(["a/b/c.txt", "a/d/", "e"].into_iter());
+        for p in ["a", "a/b", "a/b/c.txt", "a/d", "e"] {
+            assert!(set.contains(p), "{p}");
+        }
+        assert!(!set.contains("a/b/c"));
+        assert!(!set.contains("b"));
     }
 }
