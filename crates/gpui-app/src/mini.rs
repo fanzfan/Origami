@@ -58,13 +58,14 @@ pub struct MiniWindow {
     /// 需要转交主窗口打开的归档（如需要密码）。
     handoff: Vec<PathBuf>,
     close_requested: bool,
+    window: AnyWindowHandle,
     /// 按住卡片空白处拖动窗口。
     dragging: bool,
     _appearance: Option<Subscription>,
 }
 
 impl MiniWindow {
-    pub fn new(tasks: Vec<QuickTask>, cx: &mut Context<Self>) -> Self {
+    pub fn new(tasks: Vec<QuickTask>, window: &Window, cx: &mut Context<Self>) -> Self {
         // 批次通常只含一种动作；只有解压时标题显示“解压”。
         let all_extract = !tasks.is_empty() && tasks.iter().all(|t| matches!(t, QuickTask::Extract { .. }));
         // 压缩在前、解压在后（同 Tauri 版）。
@@ -81,6 +82,7 @@ impl MiniWindow {
             done: false,
             handoff: Vec::new(),
             close_requested: false,
+            window: window.window_handle(),
             dragging: false,
             _appearance: None,
         };
@@ -112,9 +114,15 @@ impl MiniWindow {
     }
 
     /// 只关闭小窗自己；主窗口等其他窗口还在时进程继续运行（最后一个窗口关闭才退出）。
+    ///
+    /// 不能等到 `render` 里再关：macOS 不给被完全遮住的窗口发绘制帧，而解压完成时
+    /// 弹出的访达窗口正好会盖住小窗，那样它永远不会关，进程也不退出。
     fn close(&mut self, cx: &mut Context<Self>) {
         self.close_requested = true;
-        cx.notify();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {
@@ -189,8 +197,7 @@ impl MiniWindow {
         if !self.handoff.is_empty() {
             let paths = std::mem::take(&mut self.handoff);
             crate::open_main_window_with(paths, cx);
-            self.close_requested = true;
-            cx.notify();
+            self.close(cx);
             return;
         }
         if self.failed {
@@ -217,10 +224,7 @@ impl MiniWindow {
 }
 
 impl Render for MiniWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.close_requested {
-            window.defer(cx, |window, _| window.remove_window());
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(cx);
         let verb = self.verb.key();
         let (tone, state) = if self.error.is_some() {

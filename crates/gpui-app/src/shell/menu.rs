@@ -35,7 +35,8 @@ pub fn install(cx: &mut App) {
             MenuItem::os_action(tr("gpui.menu.paste"), Paste, OsAction::Paste),
             MenuItem::os_action(tr("gpui.menu.selectAll"), SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new(tr("gpui.menu.view")).items([MenuItem::action(tr("gpui.menu.fullScreen"), ToggleFullScreen)]),
+        // 系统会往这个菜单里自动加「进入 / 退出全屏幕」（🌐F），再写一条就重复了；⌃⌘F 仍由快捷键绑定处理。
+        Menu::new(tr("gpui.menu.view")),
         // 系统按名字「Window」认出窗口菜单并自动补条目；中文下只是普通菜单，不影响使用。
         Menu::new(tr("gpui.menu.window")).items([
             MenuItem::action(tr("gpui.menu.minimize"), Minimize),

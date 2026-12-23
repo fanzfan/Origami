@@ -79,9 +79,17 @@ impl OrigamiWindow {
                 this.sync_material(window, cx);
             }),
         ];
-        subs.shrink_to_fit();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // 点标题栏或空白处时焦点落在根元素上；转交给当前视图，否则列表的 ⌘F、方向键等会失效。
+        subs.push(cx.on_focus(&focus, window, |this, window, cx| {
+            if let Some(b) = &this.browser {
+                b.focus_handle(cx).focus(window, cx);
+            } else if let (true, Some(e)) = (this.in_explorer, &this.explorer) {
+                e.focus_handle(cx).focus(window, cx);
+            }
+        }));
+        subs.shrink_to_fit();
         let mut this = Self {
             focus,
             welcome,
@@ -1002,7 +1010,8 @@ impl Render for OrigamiWindow {
             self.window_title = title.clone();
         }
         let p = palette(cx);
-        let alpha = Self::surface_alpha(cx);
+        // 全屏时窗口后面是黑底，半透明只会让界面发灰。
+        let alpha = if window.is_fullscreen() { 1.0 } else { Self::surface_alpha(cx) };
         // 文件浏览的快捷键（Backspace、Enter、全选）要求列表有焦点。
         if std::mem::take(&mut self.focus_explorer) && self.browser.is_none() && self.in_explorer {
             if let Some(e) = &self.explorer {

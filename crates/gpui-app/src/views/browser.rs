@@ -25,6 +25,7 @@ mod tree;
 
 use crate::i18n::{tr, tr_count, tr_with};
 use crate::icons::UiIcon;
+use crate::settings::AppSettings;
 use crate::model::{AppAction, LoadedArchive};
 use crate::style::{surface_shadow, BrandButton, ControlShape};
 use crate::theme::palette;
@@ -64,6 +65,10 @@ fn shortcut(key: &str) -> String {
     } else {
         format!("Ctrl+{key}")
     }
+}
+
+fn search_placeholder() -> String {
+    tr_with("gpui.browser.searchPlaceholder", &[("shortcut", shortcut("F"))])
 }
 
 pub struct ArchiveBrowser {
@@ -108,10 +113,19 @@ impl ArchiveBrowser {
     pub fn new(archive: LoadedArchive, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr_with("gpui.browser.searchPlaceholder", &[("shortcut", shortcut("F"))]))
+                .placeholder(search_placeholder())
         });
         let path_input = cx.new(|cx| InputState::new(window, cx));
+        let mut lang = crate::i18n::lang();
         let subs = vec![
+            // 占位文字存在输入框里，切换界面语言后要重新设置。
+            cx.observe_global_in::<AppSettings>(window, move |this, window, cx| {
+                let now = crate::i18n::lang();
+                if now != lang {
+                    lang = now;
+                    this.search_input.update(cx, |s, cx| s.set_placeholder(search_placeholder(), window, cx));
+                }
+            }),
             cx.subscribe_in(&search_input, window, |this, state, ev: &InputEvent, _window, cx| {
                 if let InputEvent::Change = ev {
                     this.search = state.read(cx).value().to_string();

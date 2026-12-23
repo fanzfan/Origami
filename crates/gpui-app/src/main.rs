@@ -189,7 +189,7 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
     };
     open_tracked_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
-            let mut view = MiniWindow::new(tasks, cx);
+            let mut view = MiniWindow::new(tasks, window, cx);
             view.observe_appearance(window, cx);
             // macOS：小窗是一张卡片，不显示红绿灯（其他平台为空操作）。
             crate::platform::hide_native_titlebar(window);

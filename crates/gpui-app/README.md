@@ -7,7 +7,7 @@
 
 ## 构建与运行
 
-需要较新的稳定版 Rust（GPUI 0.3 用到 1.97 之后才稳定的 API）。
+需要较新的稳定版 Rust（GPUI 0.3 用到 1.97 之后才稳定的 API；1.96 编译不过，1.100.1 可以）。
 
 ```sh
 cd crates/gpui-app
@@ -21,8 +21,10 @@ cargo test
 Linux 上还需要 `libxkbcommon-dev`、`libxkbcommon-x11-dev`。Windows 的 release 构建由
 `.github/workflows/gpui-windows.yml` 产出（含冒烟测试和主窗口截图），在 Actions 的构建产物里下载。
 
-macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩展）。macOS 部分还没有在真机上
-运行过，待验证的项目见 [`MACOS.md`](MACOS.md)。
+macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩展，需先运行
+`scripts/setup_local_signing.sh`）。已在 Apple Silicon 真机上验证：冷启动与复用窗口、深链与快捷小窗、`ask` 窗口、
+菜单与快捷键、全屏、系统文件图标、毛玻璃、从归档和文件浏览拖出到访达、RAR 分卷解压。
+没验证的（钥匙串、Touch ID、文件关联、右键菜单安装等）见 [`MACOS.md`](MACOS.md)。
 
 界面语言跟随系统，`ORIGAMI_LANG=zh-CN|en-US` 可覆盖。
 
@@ -51,7 +53,7 @@ GPUI 没有径向渐变和元素级的背景模糊，对话框标题带的光晕
 | --- | --- | --- |
 | Windows | 亚克力 | 透明窗口 + `src-tauri/src/winmat.rs` 的 accent 亚克力，不透明度可调 |
 | Windows 11 22H2+ | 云母 | GPUI 的 `MicaBackdrop`，明暗跟随应用的外观模式 |
-| macOS | 毛玻璃 | GPUI 的 `Blurred` + 75% 底色（未在真机验证） |
+| macOS | 毛玻璃 | GPUI 的 `Blurred` + 75% 底色，全屏时不透明 |
 
 根视图的底色比 Tauri 版透（那边再铺了一层 88% 的底色，材质几乎看不出来），原因见
 `root_background_alpha` 的注释。组件库的窗口根节点会先铺一层不透明底色，`theme::apply_theme`
@@ -62,5 +64,5 @@ GPUI 没有径向渐变和元素级的背景模糊，对话框标题带的光晕
 - Windows 上不能把条目拖出到资源管理器：GPUI 0.3 的 Windows 后端没有实现文件拖出（macOS 已接入）。
 - 打开归档的系统对话框不能按扩展名过滤（GPUI 的 `PathPromptOptions` 没有这个选项）。
 - 名称按字符排序，中文不按拼音。
-- macOS / Linux 未经真机验证。
+- Linux 未经真机验证；macOS 还有一部分没验证，见 `MACOS.md`。
 - 没有正式的安装包配置（macOS 只有本机用的打包脚本）。

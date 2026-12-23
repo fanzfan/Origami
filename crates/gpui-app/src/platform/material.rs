@@ -33,7 +33,7 @@ pub fn effects_on(s: &Settings) -> bool {
 ///   滑块的数值就是最终效果；
 /// - Windows 云母：系统给的是按壁纸着色的底，铺半层主题底色保留主题色相；
 /// - macOS 毛玻璃：GPUI 的 `Blurred` 去掉了系统材质自带的底色和增饱和，只剩模糊，色调全靠
-///   这一层。88% 几乎看不出模糊，取 75%；这个值没有在真机上看过，需要时在这里调。
+///   这一层。88% 几乎看不出模糊，取 75%，真机上能看到模糊，深浅色文字都清楚。
 pub fn root_background_alpha(s: &Settings) -> f32 {
     if !effects_on(s) {
         1.0
