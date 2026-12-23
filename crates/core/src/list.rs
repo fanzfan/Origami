@@ -1,6 +1,7 @@
 use crate::Error;
 use super::volume;
 use super::{detect_format, inner_name, ArchiveInfo, Entry, Format, VolumeInfo};
+use crate::dostime::{dos_to_unix, zip_mtime};
 use crate::encoding::decode_name;
 use anyhow::Context;
 use std::io::BufReader;
@@ -74,21 +75,6 @@ fn list_zip(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
         });
     }
     Ok(info)
-}
-
-fn zip_mtime<R: std::io::Read>(f: &zip::read::ZipFile<'_, R>) -> Option<i64> {
-    zipdt_to_unix(f.last_modified()?)
-}
-
-pub fn zipdt_to_unix(dt: zip::DateTime) -> Option<i64> {
-    let date = time::Date::from_calendar_date(
-        dt.year() as i32,
-        time::Month::try_from(dt.month()).ok()?,
-        dt.day(),
-    )
-    .ok()?;
-    let t = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok()?;
-    Some(time::PrimitiveDateTime::new(date, t).assume_utc().unix_timestamp())
 }
 
 pub fn nt_to_unix(nt: u64) -> Option<i64> {
@@ -215,21 +201,6 @@ fn list_rar(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
         }
     }
     Err(anyhow::Error::from(Error::PasswordRequired))
-}
-
-fn dos_to_unix(dos: u32) -> Option<i64> {
-    if dos == 0 {
-        return None;
-    }
-    let sec = ((dos & 0x1F) * 2) as u8;
-    let min = ((dos >> 5) & 0x3F) as u8;
-    let hour = ((dos >> 11) & 0x1F) as u8;
-    let day = ((dos >> 16) & 0x1F) as u8;
-    let month = ((dos >> 21) & 0x0F) as u8;
-    let year = ((dos >> 25) & 0x7F) as i32 + 1980;
-    let date = time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
-    let t = time::Time::from_hms(hour, min, sec).ok()?;
-    Some(time::PrimitiveDateTime::new(date, t).assume_utc().unix_timestamp())
 }
 
 fn tar_entries<R: std::io::Read>(mut ar: tar::Archive<R>, encoding: &str) -> anyhow::Result<Vec<Entry>> {

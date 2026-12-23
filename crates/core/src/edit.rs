@@ -2,6 +2,7 @@ use crate::Error;
 use super::create::{self, CreateOptions, SourceFile};
 use super::extract::{self, selected, Ctx, ExtractOptions, Tracker};
 use super::{detect_format, sanitize_rel_path, Format};
+use crate::dostime;
 use crate::encoding::decode_name;
 use anyhow::Context;
 use std::fs::File;
@@ -143,7 +144,12 @@ fn edit_zip(
         t.check()?;
         let e = ar.by_index_raw(i)?;
         t.set_file(e.name());
-        w.raw_copy_file(e)?;
+        // raw copy 会丢弃所有扩展字段。原条目带 UT 时间戳时，按它重算本地 DOS 时间，
+        // 否则在别的时区打的包，编辑后保留条目的时间会偏移。
+        match dostime::zip_ut_mtime(&e).and_then(dostime::unix_to_zip) {
+            Some(dt) => w.raw_copy_file_touch(e, dt, None)?,
+            None => w.raw_copy_file(e)?,
+        }
         t.add(csize)?;
     }
 

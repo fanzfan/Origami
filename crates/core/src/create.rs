@@ -1,4 +1,5 @@
 use crate::Error;
+use crate::dostime;
 use super::extract::{CountingReader, Ctx, Progress, Tracker};
 use anyhow::Context;
 use std::fs::File;
@@ -451,20 +452,26 @@ fn zip_method(opts: &CreateOptions) -> zip::CompressionMethod {
 fn zip_options(
     f: &SourceFile,
     opts: &CreateOptions,
-) -> zip::write::SimpleFileOptions {
+) -> anyhow::Result<zip::write::FullFileOptions<'static>> {
     use zip::write::FileOptions;
     let method = zip_method(opts);
-    let mut o: zip::write::SimpleFileOptions = FileOptions::default()
+    let mut o: zip::write::FullFileOptions<'static> = FileOptions::default()
         .compression_method(method)
         .unix_permissions(file_mode(&f.abs).unwrap_or(0o644))
         .large_file(true);
     if method != zip::CompressionMethod::Stored {
         o = o.compression_level(Some(opts.level.clamp(1, 9) as i64));
     }
-    if let Some(t) = file_mtime_zip(&f.abs) {
-        o = o.last_modified_time(t);
+    // DOS 时间按惯例写本地时间；UT 扩展字段写 UTC，换时区解压也准确。
+    if let Some(secs) = file_mtime_unix(&f.abs) {
+        if let Some(t) = dostime::unix_to_zip(secs) {
+            o = o.last_modified_time(t);
+        }
+        if let Some(ut) = dostime::ut_field(secs) {
+            o.add_extra_data(dostime::UT_HEADER_ID, ut, false)?;
+        }
     }
-    o
+    Ok(o)
 }
 
 fn create_zip(
@@ -487,7 +494,7 @@ pub(crate) fn zip_write_file_streamed<W: Write + std::io::Seek>(
     f: &SourceFile,
     opts: &CreateOptions,
 ) -> anyhow::Result<()> {
-    let o = zip_options(f, opts);
+    let o = zip_options(f, opts)?;
     let o = if let Some(pw) = &opts.password {
         o.with_aes_encryption(zip::AesMode::Aes256, pw)
     } else {
@@ -534,7 +541,7 @@ fn create_zip_serial(
 }
 
 /// 并行压缩：工作线程把小文件各自压成内存中的单条目 zip，主线程用
-/// raw_copy_file 合并（无需重新压缩）；目录/符号链接/大文件由主线程串行写。
+/// merge_archive 合并（无需重新压缩）；目录/符号链接/大文件由主线程串行写。
 fn create_zip_parallel(
     t: &Arc<Tracker>,
     dest: &Path,
@@ -571,6 +578,14 @@ fn create_zip_parallel_with_budget(
 
     if par_idx.is_empty() {
         return create_zip_serial(t, dest, files, opts);
+    }
+
+    // merge_archive 遇到同名条目会静默覆盖，必须事先拒绝。
+    let mut names = std::collections::HashSet::new();
+    for f in files {
+        if !names.insert((f.rel.as_str(), f.is_dir)) {
+            anyhow::bail!("压缩包内存在同名条目: {}", f.rel);
+        }
     }
 
     let out = BufWriter::new(File::create(dest)?);
@@ -661,7 +676,8 @@ fn compress_zip_entry(
     t.check()?;
     t.set_file(&f.rel);
     let mut zw = zip::ZipWriter::new(ZipSpool::new(memory_limit));
-    zw.start_file(&f.rel, zip_options(f, opts))?;
+    // 条目会原样并入最终文件；走到这里的都是小文件，不需要 ZIP64 字段。
+    zw.start_file(&f.rel, zip_options(f, opts)?.large_file(false))?;
     let mut r = CountingReader::new(
         BufReader::new(
             File::open(&f.abs).with_context(|| format!("无法读取 {}", f.abs.display()))?,
@@ -693,10 +709,10 @@ fn raw_copy_reader<W: Write + std::io::Seek, R: Read + std::io::Seek>(
         inner: reader,
         tracker: t.clone(),
     };
-    let mut ar = zip::ZipArchive::new(reader)?;
-    let entry = ar.by_index_raw(0)?;
+    let ar = zip::ZipArchive::new(reader)?;
     t.check()?;
-    w.raw_copy_file(entry)?;
+    // 不能用 raw_copy_file：它会丢弃扩展字段（UT 时间戳）。
+    w.merge_archive(ar)?;
     t.check()?;
     Ok(())
 }
@@ -935,10 +951,9 @@ fn file_mode(p: &Path) -> Option<u32> {
     }
 }
 
-fn file_mtime_zip(p: &Path) -> Option<zip::DateTime> {
-    let m = std::fs::metadata(p).ok()?.modified().ok()?;
-    let odt = time::OffsetDateTime::from(m);
-    zip::DateTime::try_from(time::PrimitiveDateTime::new(odt.date(), odt.time())).ok()
+fn file_mtime_unix(p: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(p).ok()?;
+    Some(filetime::FileTime::from_last_modification_time(&meta).unix_seconds())
 }
 
 // ---------------- 7Z ----------------

@@ -554,3 +554,315 @@ fn progress_is_reported_through_sink() {
     assert_eq!(done.len(), 2, "create 与 extract 各结束一次: {seen:?}");
     assert!(seen.last().unwrap().done);
 }
+
+// ---------------- 修改时间与时区 ----------------
+//
+// 期望值都不取决于运行机器的时区：带 UT 字段的断言在任何时区下结果相同；依赖本地时区的断言
+// 放在指定了 `TZ` 的子进程里跑（见 `run_in_zones`）。
+
+/// 2026-12-23 14:56:00 UTC（东八区 22:56）与 2026-07-01 04:00:00 UTC，分处冬、夏令时。
+const WINTER: i64 = 1_798_037_760;
+const SUMMER: i64 = 1_782_878_400;
+
+type DosDigits = (u16, u8, u8, u8, u8, u8);
+
+fn write_with_mtime(path: &Path, secs: i64) -> String {
+    fs::write(path, format!("mtime {secs}")).unwrap();
+    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+fn file_mtime(path: &Path) -> i64 {
+    filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap()).unix_seconds()
+}
+
+fn listed_mtime(archive: &Path, password: Option<&str>, name: &str) -> i64 {
+    let info = list(archive, &list_opts(password)).unwrap();
+    let entry = info.entries.iter().find(|e| e.path == name).expect(name);
+    entry.mtime.expect("条目应有修改时间")
+}
+
+/// 直接用 zip 库读出条目头里的原始 DOS 时间与 UT 字段，不经过引擎换算。
+fn raw_times(archive: &Path, name: &str) -> (DosDigits, Option<u32>) {
+    let mut ar = zip::ZipArchive::new(fs::File::open(archive).unwrap()).unwrap();
+    let index = ar.index_for_name(name).expect(name);
+    let f = ar.by_index_raw(index).unwrap();
+    let dt = f.last_modified().unwrap();
+    let ut = f.extra_data_fields().find_map(|x| match x {
+        zip::extra_fields::ExtraField::ExtendedTimestamp(ts) => ts.mod_time(),
+        _ => None,
+    });
+    ((dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second()), ut)
+}
+
+/// 模拟外部工具打的 ZIP：DOS 时间任意指定，UT 字段可有可无。
+fn write_external_zip(dest: &Path, entries: &[(&str, DosDigits, Option<i32>)]) {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(fs::File::create(dest).unwrap());
+    for (name, (y, mo, d, h, mi, s), ut) in entries {
+        let dt = zip::DateTime::from_date_and_time(*y, *mo, *d, *h, *mi, *s).unwrap();
+        let mut opts = zip::write::FullFileOptions::default().last_modified_time(dt);
+        if let Some(ut) = ut {
+            let mut data = vec![1u8];
+            data.extend(ut.to_le_bytes());
+            opts.add_extra_data(0x5455, data, false).unwrap();
+        }
+        w.start_file(*name, opts).unwrap();
+        w.write_all(name.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// 以给定的 POSIX `TZ` 在子进程里重跑名为 `test` 的测试；在子进程中则执行 `body(时区)`。
+/// 当前进程的时区不能改：测试并行运行，`setenv` 会影响其他测试。POSIX 规则串不依赖 tzdata。
+/// Windows 的本地时区不受 `TZ` 控制，因此只在 Unix 上使用。
+#[cfg(unix)]
+fn run_in_zones(test: &str, body: impl Fn(&Zone)) {
+    const MARK: &str = "ORIGAMI_TEST_ZONE";
+    if let Ok(tz) = std::env::var(MARK) {
+        return body(ZONES.iter().find(|z| z.tz == tz).unwrap());
+    }
+    for zone in ZONES {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env("TZ", zone.tz)
+            .env(MARK, zone.tz)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "TZ={}:\n{text}", zone.tz);
+        assert!(text.contains("1 passed"), "子进程没有跑到 {test}:\n{text}");
+    }
+}
+
+#[cfg(unix)]
+struct Zone {
+    tz: &'static str,
+    /// 冬令时（标准时间）偏移，秒。
+    winter_offset: i64,
+    /// WINTER / SUMMER 两个时刻的本地墙上时间。
+    winter_local: DosDigits,
+    summer_local: DosDigits,
+}
+
+#[cfg(unix)]
+const ZONES: &[Zone] = &[
+    Zone {
+        tz: "CST-8",
+        winter_offset: 8 * 3600,
+        winter_local: (2026, 12, 23, 22, 56, 0),
+        summer_local: (2026, 7, 1, 12, 0, 0),
+    },
+    Zone {
+        tz: "EST5EDT,M3.2.0,M11.1.0",
+        winter_offset: -5 * 3600,
+        winter_local: (2026, 12, 23, 9, 56, 0),
+        summer_local: (2026, 7, 1, 0, 0, 0),
+    },
+    Zone {
+        tz: "UTC0",
+        winter_offset: 0,
+        winter_local: (2026, 12, 23, 14, 56, 0),
+        summer_local: (2026, 7, 1, 4, 0, 0),
+    },
+];
+
+/// 新建 → 列表 → 解压，修改时间精确到秒不变（奇数秒只有 UT 能保住，DOS 精度是 2 秒）。
+#[test]
+fn zip_mtime_roundtrip() {
+    // (密码, 线程数)：分别走串行、并行合并、AES 三条写入路径。
+    for (password, threads) in [(None, 1), (None, 4), (Some("pw"), 0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = vec![
+            write_with_mtime(&tmp.path().join("w.txt"), WINTER + 1),
+            write_with_mtime(&tmp.path().join("s.txt"), SUMMER + 1),
+        ];
+        let dest = tmp.path().join("t.zip");
+        let mut opts = create_opts("zip", password);
+        opts.threads = threads;
+        create(&ctx(), &dest, &sources, &opts).unwrap();
+
+        let out = tmp.path().join("out");
+        extract(&ctx(), &dest, &out, &extract_opts(password, false)).unwrap();
+        for (name, secs) in [("w.txt", WINTER + 1), ("s.txt", SUMMER + 1)] {
+            assert_eq!(raw_times(&dest, name).1, Some(secs as u32), "{name} threads={threads}");
+            assert_eq!(listed_mtime(&dest, password, name), secs, "{name} threads={threads}");
+            assert_eq!(file_mtime(&out.join(name)), secs, "{name} threads={threads}");
+        }
+    }
+}
+
+/// 外部 ZIP 同时有 UT 与 DOS 时间时以 UT 为准；编辑后，新增与保留的条目时间都正确。
+#[test]
+fn zip_external_ut_wins_and_survives_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("ext.zip");
+    // DOS 时间故意与 UT 相差数年，任何时区都不可能碰巧相等。
+    write_external_zip(&dest, &[("old.txt", (2001, 2, 3, 4, 5, 6), Some(WINTER as i32))]);
+    assert_eq!(listed_mtime(&dest, None, "old.txt"), WINTER);
+
+    let added = write_with_mtime(&tmp.path().join("new.txt"), SUMMER + 1);
+    let opts = origami_core::edit::EditOptions {
+        job_id: "t".into(),
+        password: None,
+        encoding: "auto".into(),
+    };
+    origami_core::edit::add_files(&ctx(), &dest, &[added], "", &opts).unwrap();
+    assert_eq!(listed_mtime(&dest, None, "old.txt"), WINTER);
+    assert_eq!(listed_mtime(&dest, None, "new.txt"), SUMMER + 1);
+
+    let out = tmp.path().join("out");
+    extract(&ctx(), &dest, &out, &extract_opts(None, false)).unwrap();
+    assert_eq!(file_mtime(&out.join("old.txt")), WINTER);
+    assert_eq!(file_mtime(&out.join("new.txt")), SUMMER + 1);
+}
+
+/// 只有 DOS 时间的外部 ZIP 按该时刻的本地时区（含夏令时）解释。
+#[cfg(unix)]
+#[test]
+fn zip_external_dos_time_is_local() {
+    run_in_zones("zip_external_dos_time_is_local", |zone| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dos.zip");
+        write_external_zip(
+            &dest,
+            &[
+                ("w.txt", zone.winter_local, None),
+                ("s.txt", zone.summer_local, None),
+                // 美东 2026-03-08 02:30 被夏令时跳过：按跳变前的偏移解释，不能丢失时间。
+                ("gap.txt", (2026, 3, 8, 2, 30, 0), None),
+            ],
+        );
+        let out = tmp.path().join("out");
+        extract(&ctx(), &dest, &out, &extract_opts(None, false)).unwrap();
+        let gap = 1_772_937_000 - zone.winter_offset; // 2026-03-08 02:30:00 UTC 减偏移
+        for (name, secs) in [("w.txt", WINTER), ("s.txt", SUMMER), ("gap.txt", gap)] {
+            assert_eq!(listed_mtime(&dest, None, name), secs, "{name}");
+            assert_eq!(file_mtime(&out.join(name)), secs, "{name}");
+        }
+    });
+}
+
+/// 新建与编辑写入的 DOS 时间是本地时间，供只认 DOS 时间的工具使用。
+#[cfg(unix)]
+#[test]
+fn zip_writes_local_dos_time() {
+    run_in_zones("zip_writes_local_dos_time", |zone| {
+        for threads in [1, 4] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sources = vec![
+                write_with_mtime(&tmp.path().join("w.txt"), WINTER),
+                write_with_mtime(&tmp.path().join("s.txt"), SUMMER),
+            ];
+            let dest = tmp.path().join("t.zip");
+            let mut opts = create_opts("zip", None);
+            opts.threads = threads;
+            create(&ctx(), &dest, &sources, &opts).unwrap();
+            assert_eq!(raw_times(&dest, "w.txt"), (zone.winter_local, Some(WINTER as u32)));
+            assert_eq!(raw_times(&dest, "s.txt"), (zone.summer_local, Some(SUMMER as u32)));
+        }
+
+        // 编辑：带 UT 的保留条目按 UT 重算 DOS 时间，只有 DOS 时间的原样保留。
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("ext.zip");
+        let dos_only = (2020, 5, 6, 7, 8, 10);
+        write_external_zip(
+            &dest,
+            &[
+                ("ut.txt", (2001, 2, 3, 4, 5, 6), Some(SUMMER as i32)),
+                ("dos.txt", dos_only, None),
+            ],
+        );
+        let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+        let opts = origami_core::edit::EditOptions {
+            job_id: "t".into(),
+            password: None,
+            encoding: "auto".into(),
+        };
+        origami_core::edit::add_files(&ctx(), &dest, &[added], "", &opts).unwrap();
+        assert_eq!(raw_times(&dest, "ut.txt").0, zone.summer_local);
+        assert_eq!(raw_times(&dest, "dos.txt").0, dos_only);
+        assert_eq!(raw_times(&dest, "new.txt"), (zone.winter_local, Some(WINTER as u32)));
+    });
+}
+
+/// 手工拼一个最小的 RAR4（单文件、仅存储），以便指定任意 DOS 时间。
+#[cfg(unix)]
+fn write_rar4(dest: &Path, name: &str, (y, mo, d, h, mi, s): DosDigits, data: &[u8]) {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    }
+    // 块头：低 16 位 CRC32，后跟类型、标志、头长度与各类型自己的字段。
+    fn block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
+        let mut head = vec![kind];
+        head.extend(flags.to_le_bytes());
+        head.extend((fields.len() as u16 + 7).to_le_bytes());
+        head.extend(fields);
+        let mut out = (crc32(&head) as u16).to_le_bytes().to_vec();
+        out.extend(head);
+        out
+    }
+    let date = (u32::from(y) - 1980) << 9 | u32::from(mo) << 5 | u32::from(d);
+    let time = u32::from(h) << 11 | u32::from(mi) << 5 | u32::from(s) / 2;
+    let size = (data.len() as u32).to_le_bytes();
+    let mut file = Vec::new();
+    file.extend(size); // 压缩后大小
+    file.extend(size); // 原始大小
+    file.push(3); // 宿主系统：Unix
+    file.extend(crc32(data).to_le_bytes());
+    file.extend((date << 16 | time).to_le_bytes());
+    file.extend([20, 0x30]); // 解压所需版本 2.0；仅存储
+    file.extend((name.len() as u16).to_le_bytes());
+    file.extend(0o100644u32.to_le_bytes());
+    file.extend(name.as_bytes());
+
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    out.extend(block(0x73, 0, &[0; 6]));
+    out.extend(block(0x74, 0x8000, &file));
+    out.extend(data);
+    out.extend(block(0x7b, 0x4000, &[]));
+    fs::write(dest, out).unwrap();
+}
+
+/// RAR 的 DOS 时间同样是本地时间，且列表结果与 libunrar 解压时自己写到文件上的时间一致。
+#[cfg(unix)]
+#[test]
+fn rar_dos_time_is_local() {
+    run_in_zones("rar_dos_time_is_local", |zone| {
+        for (local, secs) in [(zone.winter_local, WINTER), (zone.summer_local, SUMMER)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let rar = tmp.path().join("t.rar");
+            write_rar4(&rar, "f.txt", local, b"rar time");
+            assert_eq!(listed_mtime(&rar, None, "f.txt"), secs);
+
+            let out = tmp.path().join("out");
+            extract(&ctx(), &rar, &out, &extract_opts(None, false)).unwrap();
+            assert_eq!(fs::read(out.join("f.txt")).unwrap(), b"rar time");
+            assert_eq!(file_mtime(&out.join("f.txt")), secs);
+        }
+    });
+}
+
+/// 并行合并时同名条目必须报错，不能静默丢掉其中一个，也不能动已有的目标文件。
+#[test]
+fn zip_duplicate_names_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sources = Vec::new();
+    for dir in ["a", "b"] {
+        fs::create_dir(tmp.path().join(dir)).unwrap();
+        sources.push(write_with_mtime(&tmp.path().join(dir).join("same.txt"), WINTER));
+    }
+    let dest = tmp.path().join("dup.zip");
+    fs::write(&dest, "existing").unwrap();
+    let mut opts = create_opts("zip", None);
+    opts.threads = 4;
+    let err = create(&ctx(), &dest, &sources, &opts).unwrap_err();
+    assert!(err.to_string().contains("same.txt"), "{err}");
+    assert_eq!(fs::read(&dest).unwrap(), b"existing");
+}
