@@ -6,13 +6,14 @@
 //! “完成”约 0.8 秒后退出；出错时停在错误信息上，等用户关闭。
 
 use crate::i18n::{explain_error, tr};
+use crate::icons::UiIcon;
 use crate::jobs::{self, Job, JobError, JobKind};
 use crate::main_window::file_name;
 use crate::settings::AppSettings;
 use crate::shell::progress::{render_task_card, TaskCard, Tone};
-use gpui_kit::assets::IconName;
+use crate::style::ControlShape;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable};
 use gpui_kit::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -57,13 +58,14 @@ pub struct MiniWindow {
     /// 需要转交主窗口打开的归档（如需要密码）。
     handoff: Vec<PathBuf>,
     close_requested: bool,
+    window: AnyWindowHandle,
     /// 按住卡片空白处拖动窗口。
     dragging: bool,
     _appearance: Option<Subscription>,
 }
 
 impl MiniWindow {
-    pub fn new(tasks: Vec<QuickTask>, cx: &mut Context<Self>) -> Self {
+    pub fn new(tasks: Vec<QuickTask>, window: &Window, cx: &mut Context<Self>) -> Self {
         // 批次通常只含一种动作；只有解压时标题显示“解压”。
         let all_extract = !tasks.is_empty() && tasks.iter().all(|t| matches!(t, QuickTask::Extract { .. }));
         // 压缩在前、解压在后（同 Tauri 版）。
@@ -80,6 +82,7 @@ impl MiniWindow {
             done: false,
             handoff: Vec::new(),
             close_requested: false,
+            window: window.window_handle(),
             dragging: false,
             _appearance: None,
         };
@@ -111,9 +114,15 @@ impl MiniWindow {
     }
 
     /// 只关闭小窗自己；主窗口等其他窗口还在时进程继续运行（最后一个窗口关闭才退出）。
+    ///
+    /// 不能等到 `render` 里再关：macOS 不给被完全遮住的窗口发绘制帧，而解压完成时
+    /// 弹出的访达窗口正好会盖住小窗，那样它永远不会关，进程也不退出。
     fn close(&mut self, cx: &mut Context<Self>) {
         self.close_requested = true;
-        cx.notify();
+        let handle = self.window;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
     }
 
     fn next(&mut self, cx: &mut Context<Self>) {
@@ -188,8 +197,7 @@ impl MiniWindow {
         if !self.handoff.is_empty() {
             let paths = std::mem::take(&mut self.handoff);
             crate::open_main_window_with(paths, cx);
-            self.close_requested = true;
-            cx.notify();
+            self.close(cx);
             return;
         }
         if self.failed {
@@ -216,10 +224,7 @@ impl MiniWindow {
 }
 
 impl Render for MiniWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.close_requested {
-            window.defer(cx, |window, _| window.remove_window());
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette(cx);
         let verb = self.verb.key();
         let (tone, state) = if self.error.is_some() {
@@ -230,15 +235,14 @@ impl Render for MiniWindow {
             (Tone::Running, "running")
         };
         let icon = match tone {
-            Tone::Done => IconName::CircleCheck,
-            Tone::Error => IconName::TriangleAlert,
-            Tone::Running if self.verb == Verb::Extract => IconName::PackageOpen,
-            Tone::Running => IconName::Archive,
+            Tone::Done => UiIcon::Verify,
+            _ if self.verb == Verb::Extract => UiIcon::Extract,
+            _ => UiIcon::Archive,
         };
         let button = match tone {
             Tone::Error => Some(
                 Button::new("mini-close")
-                    .small()
+                    .control_small()
                     .label(tr("common.close"))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
                     .into_any_element(),
@@ -247,7 +251,7 @@ impl Render for MiniWindow {
                 let cancelling = self.job.as_ref().is_some_and(|j| j.is_cancelling());
                 Some(
                     Button::new("mini-cancel")
-                        .small()
+                        .control_small()
                         .label(tr("common.cancel"))
                         .disabled(cancelling || self.job.is_none())
                         .on_click(cx.listener(|this, _, _, cx| {

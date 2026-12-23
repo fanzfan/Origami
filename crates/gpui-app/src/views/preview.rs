@@ -13,18 +13,18 @@
 use crate::i18n::{explain_error, tr, tr_with};
 use base64::Engine as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{v_flex, ActiveTheme, WindowExt};
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::style::{BrandButton, ControlShape};
 use origami_core::preview::Preview;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 预览区高度。
-const BODY_H: f32 = 460.;
+/// 预览区最大高度占窗口高度的比例（`.preview-body` 的 `max-height: 55vh`）。
+const BODY_VH: f32 = 0.55;
 /// 超过这个字节数的文本改用按行的虚拟列表显示。
 const EDITOR_LIMIT: usize = 512 * 1024;
 /// 虚拟列表模式下，长行按这个字符数折成多行（等宽字体下近似自动换行）。
@@ -106,7 +106,7 @@ fn wrap_lines(text: &str, cols: usize) -> Vec<SharedString> {
 }
 
 impl Render for PreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let (size, truncated, body) = match &self.state {
@@ -130,7 +130,7 @@ impl Render for PreviewView {
         let mono = theme.mono_font_family.clone();
         let frame = div()
             .w_full()
-            .h(px(BODY_H))
+            .h(window.viewport_size().height * BODY_VH)
             .rounded(px(8.))
             .border_1()
             .border_color(theme.border)
@@ -224,20 +224,20 @@ pub fn open_preview(
         })
         .detach();
 
-    window.open_dialog(cx, move |dialog, _, cx| {
-        crate::style::dialog_frame(dialog, cx)
-            .title(title.clone())
-            .w(px(820.))
-            .child(view.clone())
-            .footer(
-                DialogFooter::new().child(
-                    Button::new("preview-close")
-                        .primary()
-                        .label(tr("common.close"))
-                        .brand(true, cx)
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
-            )
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let close = Button::new("preview-close")
+            .primary()
+            .control()
+            .label(tr("common.close"))
+            .brand(true, cx)
+            .on_click(|_, window, cx| window.close_dialog(cx));
+        let content = Modal::new(title.clone(), |_, window, cx| window.close_dialog(cx)).render(
+            v_flex().child(view.clone()),
+            vec![close.into_any_element()],
+            window,
+            cx,
+        );
+        crate::style::dialog_frame(dialog, cx).w(px(720.)).child(content)
     });
 }
 

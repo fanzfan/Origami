@@ -3,10 +3,10 @@
 use super::tree::{self, Row};
 use crate::i18n::{tr, tr_with};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, WindowExt};
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::style::{BrandButton, ControlShape};
 
 /// 属性表的 (标签, 值)。
 fn rows(e: &Row) -> Vec<(String, String)> {
@@ -43,28 +43,28 @@ fn rows(e: &Row) -> Vec<(String, String)> {
 
 pub(super) fn open(row: Row, window: &mut Window, cx: &mut App) {
     let items = rows(&row);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let muted = cx.theme().muted_foreground;
-        let table = v_flex().gap_1().text_sm().children(items.iter().map(|(k, v)| {
+        let table = v_flex().text_size(px(13.)).children(items.iter().map(|(k, v)| {
             h_flex()
                 .items_start()
                 .gap(px(14.))
-                .py(px(4.))
+                .py(px(6.))
                 .child(div().w(px(84.)).flex_none().whitespace_nowrap().text_color(muted).child(k.clone()))
                 .child(div().flex_1().min_w_0().child(v.clone()))
         }));
-        crate::style::dialog_frame(dialog, cx)
-            .title(tr("gpui.properties.title"))
-            .w(px(460.))
-            .child(table)
-            .footer(
-                DialogFooter::new().child(
-                    Button::new("props-close")
-                        .primary()
-                        .label(tr("common.close"))
-                        .brand(true, cx)
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
-            )
+        let close = Button::new("props-close")
+            .primary()
+            .control()
+            .label(tr("common.close"))
+            .brand(true, cx)
+            .on_click(|_, window, cx| window.close_dialog(cx));
+        let content = Modal::new(tr("gpui.properties.title"), |_, window, cx| window.close_dialog(cx)).render(
+            v_flex().child(table),
+            vec![close.into_any_element()],
+            window,
+            cx,
+        );
+        crate::style::dialog_frame(dialog, cx).w(px(480.)).child(content)
     });
 }

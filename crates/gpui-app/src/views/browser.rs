@@ -11,19 +11,21 @@
 //! - `tree`：从扁平条目推导目录层级、排序、面包屑与格式化（纯逻辑，带单元测试）；
 //! - `pathbar`：路径栏（面包屑 / 点击空白处编辑完整路径）；
 //! - `menu`：行右键菜单；
-//! - `properties`：条目属性弹窗；
-//! - `icons`：内嵌的单色线性图标。
+//! - `drag_out`：把条目拖出到应用外（macOS）；
+//! - `properties`：条目属性弹窗。
 //!
 //! 与 Tauri 版一致：双击目录进入，双击文件预览（`AppAction::Preview`）；
 //! “用默认程序打开”在右键菜单里（`AppAction::OpenEntryExternal`）。
 
-mod icons;
+mod drag_out;
 mod menu;
 mod pathbar;
 mod properties;
 mod tree;
 
 use crate::i18n::{tr, tr_count, tr_with};
+use crate::icons::UiIcon;
+use crate::settings::AppSettings;
 use crate::model::{AppAction, LoadedArchive};
 use crate::style::{surface_shadow, BrandButton, ControlShape};
 use crate::theme::palette;
@@ -35,7 +37,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use icons::UiIcon;
 use std::collections::HashSet;
 use tree::{Row, SortKey};
 
@@ -66,6 +67,10 @@ fn shortcut(key: &str) -> String {
     }
 }
 
+fn search_placeholder() -> String {
+    tr_with("gpui.browser.searchPlaceholder", &[("shortcut", shortcut("F"))])
+}
+
 pub struct ArchiveBrowser {
     archive: LoadedArchive,
     loading: bool,
@@ -90,6 +95,9 @@ pub struct ArchiveBrowser {
     /// 下一次渲染时把焦点给路径输入框。
     focus_path_input: bool,
     scroll: UniformListScrollHandle,
+    /// 正在进行的拖出（见 `drag_out`），`drag_seq` 每次拖动加一。
+    drag_stage: Option<drag_out::DragStage>,
+    drag_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -105,10 +113,19 @@ impl ArchiveBrowser {
     pub fn new(archive: LoadedArchive, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr_with("gpui.browser.searchPlaceholder", &[("shortcut", shortcut("F"))]))
+                .placeholder(search_placeholder())
         });
         let path_input = cx.new(|cx| InputState::new(window, cx));
+        let mut lang = crate::i18n::lang();
         let subs = vec![
+            // 占位文字存在输入框里，切换界面语言后要重新设置。
+            cx.observe_global_in::<AppSettings>(window, move |this, window, cx| {
+                let now = crate::i18n::lang();
+                if now != lang {
+                    lang = now;
+                    this.search_input.update(cx, |s, cx| s.set_placeholder(search_placeholder(), window, cx));
+                }
+            }),
             cx.subscribe_in(&search_input, window, |this, state, ev: &InputEvent, _window, cx| {
                 if let InputEvent::Change = ev {
                     this.search = state.read(cx).value().to_string();
@@ -144,6 +161,8 @@ impl ArchiveBrowser {
             path_editing: false,
             focus_path_input: false,
             scroll: UniformListScrollHandle::new(),
+            drag_stage: None,
+            drag_seq: 0,
             _subscriptions: subs,
         };
         this.recompute();
@@ -509,7 +528,7 @@ impl ArchiveBrowser {
                     Button::new("delete")
                         .small()
                         .control()
-                        .danger()
+                        .danger_text(n > 0, cx)
                         .icon(UiIcon::Delete.icon())
                         .label(with_count("gpui.browser.delete"))
                         .tooltip(tr("gpui.browser.deleteTitle"))
@@ -545,10 +564,11 @@ impl ArchiveBrowser {
                     }),
             )
             .child(
-                div().w(px(260.)).child(
+                div().w(px(210.)).child(
                     Input::new(&self.search_input)
                         .h(crate::style::CONTROL_HEIGHT)
                         .rounded(crate::style::CONTROL_RADIUS)
+                        .bg(palette(cx).bg_elev)
                         .cleanable(true)
                         .prefix(Icon::new(IconName::Search).small()),
                 ),
@@ -595,7 +615,7 @@ impl ArchiveBrowser {
             .rounded_t(px(13.))
             .border_b_1()
             .border_color(theme.border)
-            .child(cell("col-name", tr("gpui.browser.col.name"), Some(SortKey::Name)).flex_1().min_w_0().pl(px(26.)))
+            .child(cell("col-name", tr("gpui.browser.col.name"), Some(SortKey::Name)).flex_1().min_w_0())
             .child(cell("col-size", tr("gpui.browser.col.size"), Some(SortKey::Size)).w(px(COL_SIZE)).text_right())
             .child(cell("col-packed", tr("gpui.browser.col.packed"), None).w(px(COL_PACKED)).text_right())
             .child(cell("col-ratio", tr("gpui.browser.col.ratio"), Some(SortKey::Ratio)).w(px(COL_RATIO)).text_right())
@@ -622,8 +642,8 @@ impl ArchiveBrowser {
                     this.go_up(window, cx);
                 }
             }))
-            .child(UiIcon::Up.icon().size(px(18.)).text_color(theme.muted_foreground))
-            .child(div().text_color(theme.muted_foreground).child(label))
+            .child(UiIcon::Up.icon().size(px(18.)).text_color(palette(cx).accent_text))
+            .child(label)
             .into_any_element()
     }
 
@@ -636,11 +656,22 @@ impl ArchiveBrowser {
         let size = if row.is_dir && row.size == 0 { "—".to_string() } else { tree::fmt_size(row.size) };
         let packed = if row.compressed > 0 { tree::fmt_size(row.compressed) } else { "—".to_string() };
         let ratio = tree::ratio_of(row.size, row.compressed).map_or("—".to_string(), |r| format!("{r}%"));
-        let icon = if row.is_dir { UiIcon::Folder } else { UiIcon::File };
+        let fallback = if row.is_dir { UiIcon::Folder } else { UiIcon::File }.icon().text_color(accent);
+        let icon = crate::style::file_icon(&row.name, row.is_dir, fallback, cx);
         let path_for_menu = row.path.clone();
         let weak = cx.entity().downgrade();
+        let (drag_owner, payload_owner) = (weak.clone(), weak.clone());
         h_flex()
             .id(("row", ix))
+            .when(drag_out::ENABLED, |d| {
+                d.on_drag(drag_out::EntryDrag(row.path.clone()), move |drag, _, _, cx| {
+                    let label = drag_owner.update(cx, |this, cx| this.begin_drag_out(&drag.0, cx)).unwrap_or_default();
+                    cx.new(|_| crate::style::DragGhost(label))
+                })
+                .external_drag_payload(move |_: &drag_out::EntryDrag, _, cx| {
+                    payload_owner.update(cx, |this, _| this.drag_out_payload()).ok().flatten()
+                })
+            })
             .w_full()
             .h(px(ROW_H))
             .relative()
@@ -668,7 +699,7 @@ impl ArchiveBrowser {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(icon.icon().size(px(18.)).flex_none().text_color(accent))
+                    .child(icon)
                     .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(row.name.clone()))
                     .when(row.encrypted, |d| {
                         d.child(

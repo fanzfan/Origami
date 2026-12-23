@@ -64,6 +64,9 @@ pub enum AppAction {
     /// 归档内当前目录变化（拖入添加文件时作为目标目录）。
     CwdChanged(String),
 
+    /// 拖出条目需要密码：主窗口询问后记住，提示用户再拖一次。
+    DragNeedsPassword,
+
     /// 让主窗口弹一条提示。
     Toast(ToastKind, String),
 }

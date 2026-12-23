@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -97,8 +98,14 @@ fn kr_entry(id: &str) -> anyhow::Result<keyring::Entry> {
     Ok(keyring::Entry::new(KR_SERVICE, id)?)
 }
 
-fn kr_get(id: &str) -> Option<String> {
-    kr_entry(id).ok().and_then(|e| e.get_password().ok())
+/// 条目不存在时为 `Ok(None)`；读取失败（用户拒绝钥匙串授权、钥匙串锁定等）必须返回错误，
+/// 不能当成「没有」：保险库是一整项，按空的写回去会抹掉全部密码。
+fn kr_get(id: &str) -> anyhow::Result<Option<String>> {
+    match kr_entry(id)?.get_password() {
+        Ok(s) => Ok(Some(s)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context("读取系统凭据库失败")),
+    }
 }
 
 fn kr_set(id: &str, password: &str) -> anyhow::Result<()> {
@@ -113,10 +120,12 @@ fn kr_del(id: &str) {
 }
 
 /// 读取保险库（单个钥匙串项）：{id: 明文}。只触碰一个项 → 只弹一次授权。
-fn read_vault() -> HashMap<String, String> {
-    kr_get(VAULT_ACCOUNT)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// 读不出来时返回错误，调用方不得继续写入。
+fn read_vault() -> anyhow::Result<HashMap<String, String>> {
+    match kr_get(VAULT_ACCOUNT)? {
+        Some(s) => serde_json::from_str(&s).context("系统凭据库里的密码数据无法解析"),
+        None => Ok(HashMap::new()),
+    }
 }
 
 /// 写回保险库；为空时删除该项。
@@ -145,11 +154,13 @@ fn assign_ids(idx: &mut [IndexEntry]) -> bool {
 /// 统一合并进单一保险库，并删除旧的逐条钥匙串项。返回 (索引, 保险库)。
 ///
 /// 迁移**仅在首次**（仍存在旧式逐条项时）会逐条读旧项；迁移完成后此函数只读一个保险库项。
-fn load_all(app: &tauri::AppHandle) -> (Vec<IndexEntry>, HashMap<String, String>) {
+fn load_all(app: &tauri::AppHandle) -> anyhow::Result<(Vec<IndexEntry>, HashMap<String, String>)> {
     let mut idx = load_index(app);
     let mut idx_changed = assign_ids(&mut idx);
-    let mut vault = read_vault();
+    let mut vault = read_vault()?;
     let mut vault_changed = false;
+    // 旧数据只在保险库写成功之后才清除。
+    let mut migrated = Vec::new();
     for e in idx.iter_mut() {
         // 旧版明文文件 → 保险库。
         if let Some(pw) = e.password.take() {
@@ -161,24 +172,33 @@ fn load_all(app: &tauri::AppHandle) -> (Vec<IndexEntry>, HashMap<String, String>
             vault_changed = true;
         } else if !vault.contains_key(&e.id) {
             // 旧版逐条钥匙串项（account = id）→ 保险库，随后删除旧项。
-            if let Some(pw) = kr_get(&e.id) {
+            if let Ok(Some(pw)) = kr_get(&e.id) {
                 if e.fp.is_none() {
                     e.fp = Some(fingerprint(&pw));
                     idx_changed = true;
                 }
                 vault.insert(e.id.clone(), pw);
-                kr_del(&e.id);
+                migrated.push(e.id.clone());
                 vault_changed = true;
             }
         }
     }
     if vault_changed {
-        let _ = write_vault(&vault);
+        write_vault(&vault)?;
+        migrated.iter().for_each(|id| kr_del(id));
     }
     if idx_changed {
         let _ = save_index(app, &idx);
     }
-    (idx, vault)
+    Ok((idx, vault))
+}
+
+/// 只读场景用：读不出来时按没有密码处理。结果不可用于写回。
+fn load_all_or_empty(app: &tauri::AppHandle) -> (Vec<IndexEntry>, HashMap<String, String>) {
+    load_all(app).unwrap_or_else(|e| {
+        eprintln!("读取已存密码失败：{e:#}");
+        Default::default()
+    })
 }
 
 /// 列表元数据（不含明文，不读凭据库）。
@@ -194,7 +214,7 @@ pub fn list_meta(app: &tauri::AppHandle) -> Vec<PwMeta> {
 
 /// 读取全部明文（仅在用户主动「显示密码」时调用）。只读一个保险库项 → 只弹一次授权。
 pub fn reveal_all(app: &tauri::AppHandle) -> Vec<RevealedPassword> {
-    let (idx, vault) = load_all(app);
+    let (idx, vault) = load_all_or_empty(app);
     idx.into_iter()
         .filter_map(|e| vault.get(&e.id).map(|pw| RevealedPassword { id: e.id, password: pw.clone() }))
         .collect()
@@ -210,7 +230,7 @@ pub fn add(app: &tauri::AppHandle, password: String, label: Option<String>) -> a
         return save_index(app, &idx);
     }
     // 新密码：写入保险库（读一次 + 写一次）。
-    let mut vault = read_vault();
+    let mut vault = read_vault()?;
     let id = new_id();
     vault.insert(id.clone(), password);
     write_vault(&vault)?;
@@ -222,7 +242,7 @@ pub fn remove(app: &tauri::AppHandle, id: &str) -> anyhow::Result<()> {
     let mut idx = load_index(app);
     assign_ids(&mut idx);
     idx.retain(|e| e.id != id);
-    let mut vault = read_vault();
+    let mut vault = read_vault()?;
     vault.remove(id);
     write_vault(&vault)?;
     kr_del(id); // 清掉可能残留的旧版逐条项
@@ -287,7 +307,7 @@ pub fn export_to_file(
     sep: Option<&str>,
 ) -> anyhow::Result<ExportReport> {
     let sep = effective_sep(sep);
-    let (idx, vault) = load_all(app);
+    let (idx, vault) = load_all(app)?;
     let mut items = Vec::new();
     let mut skipped = 0usize;
     for e in idx {
@@ -340,7 +360,7 @@ pub fn import_from_file(
 
 /// 批量新增：按指纹去重（含批内自去重），只写一次索引与保险库。
 pub fn add_many(app: &tauri::AppHandle, list: Vec<String>) -> anyhow::Result<ImportReport> {
-    let (mut idx, mut vault) = load_all(app);
+    let (mut idx, mut vault) = load_all(app)?;
     let mut seen: HashSet<String> = idx.iter().filter_map(|e| e.fp.clone()).collect();
     let mut added = 0usize;
     let mut duplicated = 0usize;
@@ -372,6 +392,6 @@ pub fn add_many(app: &tauri::AppHandle, list: Vec<String>) -> anyhow::Result<Imp
 /// 候选密码，按列表（用户可拖动调整的）顺序尝试。只读一个保险库项 → 只弹一次授权。
 /// 仅用于打开/解压加密归档时自动试密码。
 pub fn candidates(app: &tauri::AppHandle) -> Vec<String> {
-    let (idx, vault) = load_all(app);
+    let (idx, vault) = load_all_or_empty(app);
     idx.into_iter().filter_map(|e| vault.get(&e.id).cloned()).collect()
 }

@@ -8,13 +8,15 @@
 use super::extract::ui::{self, Opt, OptSelect};
 use crate::i18n::{tr, tr_count, tr_with};
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, WindowExt};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::select::SelectEvent;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::{h_flex, v_flex, Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::icons::UiIcon;
+use crate::style::{BrandButton, ControlShape};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -360,7 +362,7 @@ impl CreateForm {
         cx.emit(CreateFormEvent::Confirm(choice));
     }
 
-    fn render_body(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let n = self.sources.len();
         let first = self.sources.first();
         let source_name = first.map(|p| ui::file_name(p)).unwrap_or_else(|| tr("app.dialog.create.sourceUnknown"));
@@ -374,51 +376,55 @@ impl CreateForm {
         } else {
             tr("app.dialog.create.source")
         };
-        let theme = cx.theme();
-        let (primary, muted) = (theme.primary, theme.muted_foreground);
+        let p = crate::theme::palette(cx);
 
         let dest_row = h_flex()
-            .gap_2()
-            .child(div().flex_1().min_w_0().child(Input::new(&self.dest)))
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().child(ui::input(&self.dest, cx)))
             .child(
                 Button::new("create-browse")
-                    .outline()
-                    .icon(IconName::FolderOpen)
+                    .control()
+                    .icon(UiIcon::FolderOpen)
                     .label(tr("app.dialog.create.browse"))
                     .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
             );
 
         let level_label = tr(level_label_key(self.level));
+        let level_name = tr("app.dialog.create.level.label");
+        let level_slider = ui::range(&self.level_slider, level_name.clone(), true, window, cx).into_any_element();
         let level_field = v_flex()
-            .gap_1p5()
+            .gap(px(6.))
             .child(
                 h_flex()
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
-                            .child(tr("app.dialog.create.level.label")),
+                            .text_color(p.text_dim)
+                            .child(level_name),
                     )
+                    // `.value-pill`
                     .child(
                         div()
-                            .px_2()
-                            .py_0p5()
+                            .px(px(8.))
+                            .py(px(3.))
                             .rounded_full()
-                            .bg(primary.opacity(0.12))
-                            .text_color(primary)
+                            .bg(p.accent_soft)
+                            .text_color(p.accent_text)
                             .text_size(px(10.))
+                            .line_height(relative(1.2))
                             .font_weight(FontWeight::BOLD)
                             .child(format!("{} · {level_label}", self.level)),
                     ),
             )
-            .child(Slider::new(&self.level_slider).accessibility_label(tr("app.dialog.create.level.label")))
+            .child(level_slider)
             .child(
                 h_flex()
+                    .mt(px(-3.))
                     .justify_between()
                     .text_size(px(10.))
-                    .text_color(muted)
+                    .text_color(p.text_dim)
                     .child(tr("app.dialog.create.level.fast"))
                     .child(tr("app.dialog.create.level.small")),
             );
@@ -429,9 +435,8 @@ impl CreateForm {
         let base = default_base_name(&self.sources);
 
         v_flex()
-            .gap_3()
             .child(ui::source_card(
-                if n > 1 { IconName::Folder } else { IconName::File },
+                if n > 1 { UiIcon::FolderArchive } else { UiIcon::FileArchive },
                 source_label,
                 source_name,
                 source_path,
@@ -441,29 +446,29 @@ impl CreateForm {
             .child(
                 h_flex()
                     .items_start()
-                    .gap_3()
+                    .gap(px(10.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(ui::field(tr("app.dialog.create.format"), Select::new(&self.format_sel), cx)),
+                            .child(ui::field(tr("app.dialog.create.format"), ui::select(&self.format_sel, cx), cx)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(ui::field(tr("app.dialog.create.volume"), Select::new(&self.volume_sel), cx)),
+                            .child(ui::field(tr("app.dialog.create.volume"), ui::select(&self.volume_sel, cx), cx)),
                     ),
             )
             .when(self.volume == "custom", |this| {
-                this.child(ui::field(tr("app.dialog.create.customVolumeLabel"), Input::new(&self.custom_mb), cx))
+                this.child(ui::field(tr("app.dialog.create.customVolumeLabel"), ui::input(&self.custom_mb, cx), cx))
             })
             .when(!methods_for(&self.format).is_empty(), |this| {
-                this.child(ui::field(tr("app.dialog.create.method"), Select::new(&self.method_sel), cx))
+                this.child(ui::field(tr("app.dialog.create.method"), ui::select(&self.method_sel, cx), cx))
             })
             .child(level_field)
             .child(
-                ui::field(tr("app.dialog.create.threads.label"), Select::new(&self.threads_sel), cx)
+                ui::field(tr("app.dialog.create.threads.label"), ui::select(&self.threads_sel, cx), cx)
                     .child(ui::hint(thread_hint, cx)),
             )
             .when(self.supports_encryption(), |this| {
@@ -471,7 +476,7 @@ impl CreateForm {
                     tr(if self.format == "zip" { "app.dialog.create.password.zip" } else { "app.dialog.create.password.sevenZip" });
                 this.child(ui::field(
                     tr_with("app.dialog.create.password.label", &[("encryption", encryption)]),
-                    Input::new(&self.password).mask_toggle(),
+                    ui::input(&self.password, cx).mask_toggle(),
                     cx,
                 ))
             })
@@ -496,50 +501,41 @@ impl CreateForm {
             })
     }
 
-    /// 嵌入时（ask 窗口）表单铺满父元素，正文滚动；对话框里则按窗口高度限制正文。
-    fn render_form(&mut self, fill: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let title = tr_count("app.dialog.create.title", self.sources.len() as u64, &[]);
         let can_start = self.can_start(cx);
-        let body = self.render_body(cx);
-        let max_body = (window.viewport_size().height - px(260.)).max(px(220.));
-        let scroll = div()
-            .id("create-body")
-            .overflow_y_scroll()
-            .map(|d| if fill { d.flex_1().min_h_0() } else { d.max_h(max_body) })
-            .child(body);
-        v_flex()
-            .gap_3()
-            .when(fill, |d| d.size_full())
-            .child(ui::header(
-                IconName::Folder,
-                Some(tr("app.dialog.create.eyebrow")),
-                title,
-                Some(tr("app.dialog.create.description")),
-                cx,
-            ))
-            .child(scroll)
-            .child(
-                ui::footer(cx)
-                    .child(
-                        Button::new("create-cancel")
-                            .label(tr("common.cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(CreateFormEvent::Cancel))),
-                    )
-                    .child(
-                        Button::new("create-start")
-                            .primary()
-                            .label(tr("app.dialog.create.start"))
-                            .disabled(!can_start)
-                            .brand_compact(can_start, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                    ),
-            )
+        let body = self.render_body(window, cx);
+        let footer = vec![
+            Button::new("create-cancel")
+                .control()
+                .min_w(px(96.))
+                .label(tr("common.cancel"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(CreateFormEvent::Cancel)))
+                .into_any_element(),
+            Button::new("create-start")
+                .primary()
+                .control()
+                .min_w(px(96.))
+                .icon(UiIcon::Archive)
+                .label(tr("app.dialog.create.start"))
+                .disabled(!can_start)
+                .brand(can_start, cx)
+                .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                .into_any_element(),
+        ];
+        Modal::new(title, cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CreateFormEvent::Cancel)))
+            .icon(UiIcon::Archive)
+            .eyebrow(tr("app.dialog.create.eyebrow"))
+            .description(tr("app.dialog.create.description"))
+            .compact()
+            .fill(self.fill)
+            .render(body, footer, window, cx)
     }
 }
 
 impl Render for CreateForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_form(self.fill, window, cx)
+        self.render_form(window, cx)
     }
 }
 
@@ -562,7 +558,7 @@ pub fn open(
         })
         .detach();
     form.update(cx, |f, _| f.fill = false);
-    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(540.)).child(form.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(520.)).child(form.clone()));
 }
 
 #[cfg(test)]

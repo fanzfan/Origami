@@ -11,7 +11,7 @@ use crate::model::AppAction;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, ActiveTheme, Icon, IconName, Sizable};
+use gpui_kit::component::{h_flex, ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -76,7 +76,7 @@ impl ArchiveBrowser {
             .mx(px(14.))
             .mb(px(10.))
             .px(px(10.))
-            .min_h(px(36.))
+            .min_h(px(40.))
             .gap(px(2.))
             .text_sm()
             .text_color(theme.muted_foreground)
@@ -112,7 +112,7 @@ impl ArchiveBrowser {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.list_hover).text_color(theme.foreground))
                     .when(current, |d| d.text_color(theme.foreground).font_weight(FontWeight::SEMIBOLD))
-                    .when(i == 0, |d| d.child(Icon::new(IconName::HardDrive).small()))
+                    .when(i == 0, |d| d.child("💻"))
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| this.on_crumb(crumb.clone(), window, cx))),
             );
@@ -135,6 +135,7 @@ impl ArchiveBrowser {
                 Button::new("select-all")
                     .ghost()
                     .xsmall()
+                    .text_color(theme.muted_foreground)
                     .label(tr("gpui.browser.selectAll"))
                     .tooltip(tr_with("gpui.browser.selectAllTitle", &[("shortcut", super::shortcut("A"))]))
                     .on_click(cx.listener(|this, _, _, cx| this.select_all(cx))),
@@ -143,6 +144,7 @@ impl ArchiveBrowser {
                 Button::new("invert-selection")
                     .ghost()
                     .xsmall()
+                    .text_color(theme.muted_foreground)
                     .label(tr("gpui.browser.invert"))
                     .on_click(cx.listener(|this, _, _, cx| this.invert_selection(cx))),
             )

@@ -11,16 +11,18 @@ use crate::platform::run_bg;
 use crate::toast;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, WindowExt};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::style::{BrandButton, ControlShape};
+use crate::theme::palette;
 use std::collections::HashMap;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| FileAssociations::new());
     view.update(cx, |v, cx| v.refresh(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("app.title.fileAssociations")).w(px(560.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(480.)).child(view.clone()));
 }
 
 pub struct FileAssociations {
@@ -119,10 +121,14 @@ impl FileAssociations {
             tr("gpui.assoc.currentSystem")
         };
         let ext = r.ext.clone();
+        // `.assoc-item`：一行一项，右侧为当前默认程序。
         h_flex()
-            .w(px(250.))
-            .gap_2()
-            .py_0p5()
+            .w_full()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .hover(|s| s.bg(palette(cx).bg_hover))
             .child(
                 Checkbox::new(SharedString::from(format!("assoc-{}", r.ext)))
                     .checked(self.wanted(&r.ext))
@@ -136,10 +142,11 @@ impl FileAssociations {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .text_right()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_xs()
+                    .text_size(px(12.))
                     .text_color(muted)
                     .child(current),
             )
@@ -153,69 +160,70 @@ impl FileAssociations {
             .filter(|r| r.kind == kind)
             .map(|r| self.render_item(r, cx).into_any_element())
             .collect();
-        h_flex().flex_wrap().gap_x_4().children(items)
+        v_flex().gap(px(2.)).children(items)
     }
 }
 
 impl Render for FileAssociations {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let supported = assoc::supported();
         let has_volumes = self.list.iter().flatten().any(|r| r.kind == AssocKind::Volume);
-        let footer = h_flex()
-            .justify_end()
-            .gap_2()
-            .pt_1()
-            .child(Button::new("assoc-close").label(tr("common.close")).on_click(|_, window, cx| window.close_dialog(cx)))
-            .child(
-                Button::new("assoc-apply")
-                    .primary()
-                    .label(tr("gpui.assoc.apply"))
-                    .loading(self.busy)
-                    .disabled(self.busy || !self.dirty() || !supported)
-                    .brand_compact(!(self.busy || !self.dirty() || !supported), cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
-            );
+        let ready = !self.busy && self.dirty() && supported;
+        let footer = vec![
+            Button::new("assoc-close")
+                .control()
+                .label(tr("common.close"))
+                .on_click(|_, window, cx| window.close_dialog(cx))
+                .into_any_element(),
+            Button::new("assoc-apply")
+                .primary()
+                .control()
+                .label(tr("gpui.assoc.apply"))
+                .loading(self.busy)
+                .disabled(!ready)
+                .brand(ready, cx)
+                .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx)))
+                .into_any_element(),
+        ];
+        let modal = Modal::new(tr("app.title.fileAssociations"), |_, window, cx| window.close_dialog(cx));
         if !supported {
-            return v_flex()
-                .gap_3()
-                .child(div().text_sm().text_color(muted).child(tr("gpui.assoc.unsupported")))
-                .child(footer);
+            let body = v_flex().child(div().text_size(px(12.)).text_color(muted).child(tr("gpui.assoc.unsupported")));
+            return modal.render(body, footer, window, cx);
         }
         let note = if cfg!(target_os = "windows") { tr("gpui.assoc.windowsNote") } else { tr("gpui.assoc.macNote") };
-        v_flex()
-            .gap_3()
-            .child(div().text_sm().text_color(muted).child(tr("gpui.assoc.hint")))
+        let body = v_flex()
+            .child(div().text_size(px(12.)).text_color(muted).child(tr("gpui.assoc.hint")))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         Button::new("assoc-all")
-                            .small()
+                            .control_small()
                             .label(tr("gpui.assoc.selectAll"))
                             .disabled(self.list.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.set_all(true, cx))),
                     )
                     .child(
                         Button::new("assoc-none")
-                            .small()
+                            .control_small()
                             .label(tr("gpui.assoc.selectNone"))
                             .disabled(self.list.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.set_all(false, cx))),
                     ),
             )
-            .when(self.list.is_none(), |d| d.child(div().text_sm().text_color(muted).child(tr("gpui.assoc.loading"))))
+            .when(self.list.is_none(), |d| d.child(div().text_size(px(12.)).text_color(muted).child(tr("gpui.assoc.loading"))))
             .child(self.render_group(AssocKind::Archive, cx))
             .when(has_volumes, |d| {
                 d.child(
                     v_flex()
                         .gap_1()
-                        .child(div().text_sm().text_color(muted).child(tr("gpui.assoc.volumeHint")))
-                        .child(div().text_xs().text_color(muted.opacity(0.8)).child(tr("gpui.assoc.volumeWarning"))),
+                        .child(div().text_size(px(12.)).text_color(muted).child(tr("gpui.assoc.volumeHint")))
+                        .child(div().text_size(px(12.)).text_color(muted.opacity(0.8)).child(tr("gpui.assoc.volumeWarning"))),
                 )
                 .child(self.render_group(AssocKind::Volume, cx))
             })
-            .child(div().text_xs().text_color(muted.opacity(0.8)).child(note))
-            .child(footer)
+            .child(div().text_size(px(12.)).text_color(muted.opacity(0.8)).child(note));
+        modal.render(body, footer, window, cx)
     }
 }

@@ -25,13 +25,24 @@ pub fn effects_on(s: &Settings) -> bool {
     supported() && s.material != "none"
 }
 
-/// 根节点背景的不透明度：材质生效时与 Tauri 版 CSS 一致取 88%（`.app` 的
-/// `color-mix(var(--bg) 88%, transparent)`），否则 1.0。
+/// 根节点背景的不透明度，没有材质时为 1.0。
+///
+/// 这里有意与 Tauri 版不同：它的 `.app` 不论哪种材质都再铺一层 88% 的底色，和材质自己的
+/// 色调叠加后几乎不透明（默认设置下合计约 99%），材质看不出来，透明度滑块也不起作用。
+/// - Windows 亚克力：窗口色调已经按「不透明度」设置混入主题底色，根节点不再上底色，
+///   滑块的数值就是最终效果；
+/// - Windows 云母：系统给的是按壁纸着色的底，铺半层主题底色保留主题色相；
+/// - macOS 毛玻璃：GPUI 的 `Blurred` 去掉了系统材质自带的底色和增饱和，只剩模糊，色调全靠
+///   这一层。88% 几乎看不出模糊，取 75%，真机上能看到模糊，深浅色文字都清楚。
 pub fn root_background_alpha(s: &Settings) -> f32 {
-    if effects_on(s) {
-        0.88
-    } else {
+    if !effects_on(s) {
         1.0
+    } else if !cfg!(target_os = "windows") {
+        0.75
+    } else if s.material == "mica" {
+        0.5
+    } else {
+        0.0
     }
 }
 
@@ -48,6 +59,9 @@ pub fn apply(s: &Settings, window: &mut Window, cx: &mut App) {
     #[cfg(target_os = "windows")]
     {
         let hwnd = super::window_hwnd(window);
+        if let Some(h) = hwnd {
+            dwm::set_dark_mode(h, crate::theme::palette(cx).dark);
+        }
         match s.material.as_str() {
             "acrylic" => {
                 // GPUI 只有“透明”能保证合成时带 alpha；随后覆盖为自定义色调的 accent 亚克力。
@@ -72,6 +86,8 @@ pub fn apply(s: &Settings, window: &mut Window, cx: &mut App) {
             _ => {
                 if let Some(h) = hwnd {
                     let _ = super::winmat::clear_acrylic(h);
+                    // GPUI 切回不透明时不会撤掉云母的系统背景。
+                    dwm::clear_backdrop(h);
                 }
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
             }
@@ -89,6 +105,38 @@ pub fn apply(s: &Settings, window: &mut Window, cx: &mut App) {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (s, window, cx);
+    }
+}
+
+/// GPUI 没有代劳的两个 DWM 窗口属性；旧系统不认识时返回错误，忽略即可。
+#[cfg(target_os = "windows")]
+mod dwm {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
+    };
+
+    fn set(hwnd: isize, attr: DWMWINDOWATTRIBUTE, value: u32) {
+        // SAFETY: 两个属性都是 4 字节（BOOL / 枚举），指针在调用期间有效。
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd as *mut c_void),
+                attr,
+                &value as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    /// 云母的明暗跟随这个属性，而 GPUI 只按系统外观设置它；应用里单独选了浅色 / 深色时要改过来。
+    pub fn set_dark_mode(hwnd: isize, dark: bool) {
+        set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+    }
+
+    /// 撤掉系统背景（DWMSBT_NONE）。
+    pub fn clear_backdrop(hwnd: isize) {
+        set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, 1);
     }
 }
 

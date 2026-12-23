@@ -4,14 +4,14 @@
 //! `loading` / `drag_over` 由主窗口设置；最近打开列表直接读 `AppSettings`。
 
 use crate::i18n::tr;
+use crate::icons::UiIcon;
 use crate::model::AppAction;
 use crate::settings::AppSettings;
 use crate::shell::assets::LOGO;
 use crate::style::{surface_shadow, tinted_border, BrandButton, ControlShape};
 use crate::theme::palette;
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -50,7 +50,7 @@ impl Welcome {
             .child(
                 Button::new("welcome-open")
                     .primary()
-                    .icon(Icon::new(IconName::Archive))
+                    .icon(UiIcon::Archive)
                     .label(tr("welcome.openArchive"))
                     .disabled(loading)
                     .control()
@@ -60,7 +60,7 @@ impl Welcome {
             .child(
                 Button::new("welcome-browse")
                     .outline()
-                    .icon(Icon::new(IconName::FolderOpen))
+                    .icon(UiIcon::FolderOpen)
                     .label(tr("welcome.browseFiles"))
                     .disabled(loading)
                     .control()
@@ -69,7 +69,7 @@ impl Welcome {
             .child(
                 Button::new("welcome-compress-files")
                     .outline()
-                    .icon(Icon::new(IconName::FileArchive))
+                    .icon(UiIcon::FileArchive)
                     .label(tr("welcome.compressFiles"))
                     .disabled(loading)
                     .control()
@@ -78,7 +78,7 @@ impl Welcome {
             .child(
                 Button::new("welcome-compress-folder")
                     .outline()
-                    .icon(Icon::new(IconName::FolderArchive))
+                    .icon(UiIcon::FolderArchive)
                     .label(tr("welcome.compressFolder"))
                     .disabled(loading)
                     .control()
@@ -103,7 +103,7 @@ impl Welcome {
             .when(!over, |d| {
                 d.border_color(p.border.blend(p.accent.opacity(0.38))).bg(p.accent_soft.opacity(0.48))
             })
-            .child(div().text_color(p.accent_text).child(Icon::new(IconName::Archive).with_size(px(26.))))
+            .child(div().text_color(p.accent_text).child(UiIcon::Archive.icon().size(px(26.))))
             .child(
                 div()
                     .text_color(p.text_dim)
@@ -166,7 +166,7 @@ impl Welcome {
                             cx.emit(AppAction::OpenArchive(path.clone()));
                         }
                     }))
-                    .child(div().text_color(p.accent_text).child(Icon::new(IconName::Archive).with_size(px(17.))))
+                    .child(div().text_color(p.accent_text).child(UiIcon::Archive.icon().size(px(17.))))
                     .child(div().flex_1().min_w_0().truncate().text_color(p.text).child(name))
                     .child(
                         div()
