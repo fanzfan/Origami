@@ -55,3 +55,7 @@ embed-resource = "3"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# 换卷回调的堆越界读修复，上游未发布；说明见 crates/unrar-patched/README.md。
+[patch.crates-io]
+unrar = { path = "../unrar-patched" }
