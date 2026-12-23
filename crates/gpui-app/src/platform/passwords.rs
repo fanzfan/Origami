@@ -12,6 +12,7 @@
 //!
 //! 凭据库读写可能阻塞（macOS 钥匙串会弹系统框），界面应在后台线程调用这里的函数。
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -67,7 +68,9 @@ struct IndexEntry {
 
 /// 凭据库抽象：生产环境是系统钥匙串 / 凭据管理器，测试里是内存表。
 trait Vault: Send + Sync {
-    fn get(&self, account: &str) -> Option<String>;
+    /// 条目不存在时为 `Ok(None)`；读取失败（用户拒绝钥匙串授权、钥匙串锁定等）必须返回错误，
+    /// 不能当成“没有”：保险库是一整项，按空的写回去会抹掉全部密码。
+    fn get(&self, account: &str) -> anyhow::Result<Option<String>>;
     fn set(&self, account: &str, secret: &str) -> anyhow::Result<()>;
     fn del(&self, account: &str);
 }
@@ -82,8 +85,12 @@ impl KeyringVault {
 }
 
 impl Vault for KeyringVault {
-    fn get(&self, account: &str) -> Option<String> {
-        Self::entry(account).ok().and_then(|e| e.get_password().ok())
+    fn get(&self, account: &str) -> anyhow::Result<Option<String>> {
+        match Self::entry(account)?.get_password() {
+            Ok(s) => Ok(Some(s)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context("读取系统凭据库失败")),
+        }
     }
     fn set(&self, account: &str, secret: &str) -> anyhow::Result<()> {
         Self::entry(account)?.set_password(secret)?;
@@ -160,12 +167,12 @@ impl Store<'_> {
         Ok(())
     }
 
-    /// 读取保险库（单个凭据项）：{id: 明文}。
-    fn read_vault(&self) -> HashMap<String, String> {
-        self.vault
-            .get(VAULT_ACCOUNT)
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// 读取保险库（单个凭据项）：{id: 明文}。读不出来时返回错误，调用方不得继续写入。
+    fn read_vault(&self) -> anyhow::Result<HashMap<String, String>> {
+        match self.vault.get(VAULT_ACCOUNT)? {
+            Some(s) => serde_json::from_str(&s).context("系统凭据库里的密码数据无法解析"),
+            None => Ok(HashMap::new()),
+        }
     }
 
     /// 写回保险库；为空时删除该项。
@@ -179,12 +186,13 @@ impl Store<'_> {
     }
 
     /// 读取索引 + 保险库，并完成一次性迁移：旧版明文文件、旧版“每条一个凭据项”
-    /// 统一合并进单一保险库，并删除旧的逐条项。
-    fn load_all(&self) -> (Vec<IndexEntry>, HashMap<String, String>) {
+    /// 统一合并进单一保险库，并删除旧的逐条项。旧数据只在保险库写成功之后才清除。
+    fn load_all(&self) -> anyhow::Result<(Vec<IndexEntry>, HashMap<String, String>)> {
         let mut idx = self.load_index();
         let mut idx_changed = assign_ids(&mut idx);
-        let mut vault = self.read_vault();
+        let mut vault = self.read_vault()?;
         let mut vault_changed = false;
+        let mut migrated = Vec::new();
         for e in idx.iter_mut() {
             if let Some(pw) = e.password.take() {
                 // 旧版明文文件 → 保险库。
@@ -196,31 +204,35 @@ impl Store<'_> {
                 vault_changed = true;
             } else if !vault.contains_key(&e.id) {
                 // 旧版逐条凭据项（account = id）→ 保险库，随后删除旧项。
-                if let Some(pw) = self.vault.get(&e.id) {
+                if let Ok(Some(pw)) = self.vault.get(&e.id) {
                     if e.fp.is_none() {
                         e.fp = Some(fingerprint(&pw));
                         idx_changed = true;
                     }
                     vault.insert(e.id.clone(), pw);
-                    self.vault.del(&e.id);
+                    migrated.push(e.id.clone());
                     vault_changed = true;
                 }
             }
         }
         if vault_changed {
-            let _ = self.write_vault(&vault);
+            self.write_vault(&vault)?;
+            migrated.iter().for_each(|id| self.vault.del(id));
         }
         if idx_changed {
             let _ = self.save_index(&idx);
         }
-        (idx, vault)
+        Ok((idx, vault))
     }
 
     /// 读索引（不读凭据库）；若索引里还有旧版明文，立即迁进保险库，保证明文不留在磁盘上。
+    /// 迁移不成功时原样返回，下次再试。
     fn load_index_migrated(&self) -> Vec<IndexEntry> {
         let idx = self.load_index();
         if idx.iter().any(|e| e.password.is_some()) {
-            return self.load_all().0;
+            if let Ok((migrated, _)) = self.load_all() {
+                return migrated;
+            }
         }
         idx
     }
@@ -235,8 +247,16 @@ impl Store<'_> {
             .collect()
     }
 
+    /// 只读场景用：读不出来时按没有密码处理。结果不可用于写回。
+    fn load_all_or_empty(&self) -> (Vec<IndexEntry>, HashMap<String, String>) {
+        self.load_all().unwrap_or_else(|e| {
+            eprintln!("读取已存密码失败：{e:#}");
+            Default::default()
+        })
+    }
+
     fn reveal_all(&self) -> Vec<RevealedPassword> {
-        let (idx, vault) = self.load_all();
+        let (idx, vault) = self.load_all_or_empty();
         idx.into_iter()
             .filter_map(|e| vault.get(&e.id).map(|pw| RevealedPassword { id: e.id, password: pw.clone() }))
             .collect()
@@ -251,7 +271,7 @@ impl Store<'_> {
             slot.label = label.or(slot.label.take());
             return self.save_index(&idx);
         }
-        let mut vault = self.read_vault();
+        let mut vault = self.read_vault()?;
         let id = new_id();
         vault.insert(id.clone(), password);
         self.write_vault(&vault)?;
@@ -263,7 +283,7 @@ impl Store<'_> {
         let mut idx = self.load_index_migrated();
         assign_ids(&mut idx);
         idx.retain(|e| e.id != id);
-        let mut vault = self.read_vault();
+        let mut vault = self.read_vault()?;
         vault.remove(id);
         self.write_vault(&vault)?;
         self.vault.del(id); // 清掉可能残留的旧版逐条项
@@ -290,7 +310,7 @@ impl Store<'_> {
 
     fn export_to_file(&self, path: &Path, sep: Option<&str>) -> anyhow::Result<ExportReport> {
         let sep = effective_sep(sep);
-        let (idx, vault) = self.load_all();
+        let (idx, vault) = self.load_all()?;
         let mut items = Vec::new();
         let mut skipped = 0usize;
         for e in idx {
@@ -322,7 +342,7 @@ impl Store<'_> {
     }
 
     fn add_many(&self, list: Vec<String>) -> anyhow::Result<ImportReport> {
-        let (mut idx, mut vault) = self.load_all();
+        let (mut idx, mut vault) = self.load_all()?;
         let mut seen: HashSet<String> = idx.iter().filter_map(|e| e.fp.clone()).collect();
         let mut added = 0usize;
         let mut duplicated = 0usize;
@@ -345,7 +365,11 @@ impl Store<'_> {
     }
 
     fn candidates(&self) -> Vec<String> {
-        let (idx, vault) = self.load_all();
+        // 一条都没存过就不碰凭据库，免得白弹一次授权。
+        if self.load_index().is_empty() {
+            return Vec::new();
+        }
+        let (idx, vault) = self.load_all_or_empty();
         idx.into_iter().filter_map(|e| vault.get(&e.id).cloned()).collect()
     }
 }
@@ -529,12 +553,14 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// 第二个字段为 true 时模拟用户拒绝授权：读取失败，写入和删除仍然放行（macOS 默认如此）。
     #[derive(Default)]
-    struct MemVault(Mutex<HashMap<String, String>>);
+    struct MemVault(Mutex<HashMap<String, String>>, std::sync::atomic::AtomicBool);
 
     impl Vault for MemVault {
-        fn get(&self, account: &str) -> Option<String> {
-            self.0.lock().unwrap().get(account).cloned()
+        fn get(&self, account: &str) -> anyhow::Result<Option<String>> {
+            anyhow::ensure!(!self.1.load(Ordering::Relaxed), "denied");
+            Ok(self.0.lock().unwrap().get(account).cloned())
         }
         fn set(&self, account: &str, secret: &str) -> anyhow::Result<()> {
             self.0.lock().unwrap().insert(account.into(), secret.into());
@@ -604,9 +630,42 @@ mod tests {
         vault.set("pw-1", "s3cret").unwrap();
 
         assert_eq!(s.candidates(), vec!["s3cret".to_string()]);
-        assert!(vault.get("pw-1").is_none(), "旧逐条项应被删除");
-        let blob = vault.get(VAULT_ACCOUNT).unwrap();
+        assert!(vault.get("pw-1").unwrap().is_none(), "旧逐条项应被删除");
+        let blob = vault.get(VAULT_ACCOUNT).unwrap().unwrap();
         assert!(blob.contains("s3cret"));
+    }
+
+    #[test]
+    fn denied_read_never_overwrites_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemVault::default();
+        let s = store(&dir, &vault);
+        s.add("a".into(), None).unwrap();
+        s.add("b".into(), None).unwrap();
+        let id = s.list_meta()[0].id.clone();
+        let file = dir.path().join("in.txt");
+        std::fs::write(&file, "c\nd\n").unwrap();
+
+        vault.1.store(true, Ordering::Relaxed);
+        assert!(s.add("c".into(), None).is_err());
+        assert!(s.remove(&id).is_err());
+        assert!(s.import_from_file(&file, None).is_err());
+        assert!(s.candidates().is_empty());
+
+        vault.1.store(false, Ordering::Relaxed);
+        assert_eq!(s.candidates(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn denied_migration_keeps_the_old_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = MemVault::default();
+        let s = store(&dir, &vault);
+        std::fs::write(&s.index, r#"[{"password":"hunter2","label":null,"added_at":1,"last_used":null}]"#).unwrap();
+        vault.1.store(true, Ordering::Relaxed);
+        assert_eq!(s.list_meta().len(), 1);
+        vault.1.store(false, Ordering::Relaxed);
+        assert_eq!(s.candidates(), vec!["hunter2"]);
     }
 
     #[test]
@@ -649,7 +708,7 @@ mod tests {
         assert_eq!(s.candidates(), vec!["c", "b"]);
         s.remove(&ids[1]).unwrap();
         s.remove(&ids[2]).unwrap();
-        assert!(vault.get(VAULT_ACCOUNT).is_none(), "清空后应删除保险库项");
+        assert!(vault.get(VAULT_ACCOUNT).unwrap().is_none(), "清空后应删除保险库项");
     }
 
     #[test]
