@@ -57,6 +57,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 - 解压、压缩等阻塞操作使用 `spawn_blocking`，通过 `Jobs`、`cancel_job` 和 `job-progress` 协作；事件监听必须按 `jobId` 过滤。引擎只通过 `ProgressSink` 和 `CancelToken` 与应用交互，不要在 `crates/core` 中引入 Tauri。
 - 引擎错误使用 `origami_core::Error` 枚举，各变体的显示文本即 `PASSWORD_REQUIRED`、`CANCELLED` 等错误标记，前端依赖它们选择交互流程；新增需要前端分流的情况时，加变体而不是拼字符串。
 - 格式识别遵循内容优先于扩展名的逻辑，保留分卷检测和文件名编码处理。解压路径必须经过 `sanitize_rel_path`；写入归档条目名使用 `/` 分隔符，避免 Windows 路径产生反斜杠条目。
+- ZIP / RAR 的 DOS 时间是本地时间，换算统一走 `crates/core/src/dostime.rs`：ZIP 读取优先用 UT（0x5455）扩展字段，写入时 DOS 本地时间与 UT 都写。引擎内不要用 `time` 读本地时区，它在多线程进程里会失败。`zip` 的 `raw_copy_file` 会丢弃扩展字段。
 - 单文件“用默认程序打开”通过 `extract_entry_to_temp` 解压到 `app_cache_dir`，再交给 opener。
 
 ## 密码与系统认证

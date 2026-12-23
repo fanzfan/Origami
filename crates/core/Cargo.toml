@@ -15,6 +15,8 @@ anyhow = "1.0.102"
 base64 = "0.22.1"
 bzip2 = "0.6.1"
 chardetng = "1.0.0"
+# 读取本地时区（ZIP / RAR 的 DOS 时间）；`time` 在多线程进程里读不到，见 src/dostime.rs
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 encoding_rs = "0.8.35"
 filetime = "0.2.29"
 flate2 = "1.1.9"
@@ -24,7 +26,6 @@ sevenz-rust2 = { version = "0.21.0", features = ["compress", "aes256", "zstd", "
 tar = "0.4.46"
 tempfile = "3.27.0"
 thiserror = "2.0.18"
-time = "0.3.47"
 unrar = "0.5.8"
 walkdir = "2.5.0"
 zip = { version = "8.6.0", features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "ppmd", "time"] }

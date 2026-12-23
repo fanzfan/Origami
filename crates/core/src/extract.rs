@@ -375,8 +375,7 @@ fn extract_zip(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
         }
-        let mtime = f.last_modified().and_then(super::list::zipdt_to_unix);
-        set_mtime(&out_path, mtime);
+        set_mtime(&out_path, crate::dostime::zip_mtime(&f));
     }
     Ok(out_base)
 }
