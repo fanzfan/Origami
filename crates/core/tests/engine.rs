@@ -766,7 +766,7 @@ fn zip_writes_local_dos_time() {
             assert_eq!(raw_times(&dest, "s.txt"), (zone.summer_local, Some(SUMMER as u32)));
         }
 
-        // 编辑：带 UT 的保留条目按 UT 重算 DOS 时间，只有 DOS 时间的原样保留。
+        // 编辑：保留条目的 DOS 时间与 UT 都原样不动（ZipCrypto 可能用 DOS 时间校验密码）。
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("ext.zip");
         let dos_only = (2020, 5, 6, 7, 8, 10);
@@ -784,8 +784,8 @@ fn zip_writes_local_dos_time() {
             encoding: "auto".into(),
         };
         origami_core::edit::add_files(&ctx(), &dest, &[added], "", &opts).unwrap();
-        assert_eq!(raw_times(&dest, "ut.txt").0, zone.summer_local);
-        assert_eq!(raw_times(&dest, "dos.txt").0, dos_only);
+        assert_eq!(raw_times(&dest, "ut.txt"), ((2001, 2, 3, 4, 5, 6), Some(SUMMER as u32)));
+        assert_eq!(raw_times(&dest, "dos.txt"), (dos_only, None));
         assert_eq!(raw_times(&dest, "new.txt"), (zone.winter_local, Some(WINTER as u32)));
     });
 }
@@ -865,4 +865,233 @@ fn zip_duplicate_names_are_rejected() {
     let err = create(&ctx(), &dest, &sources, &opts).unwrap_err();
     assert!(err.to_string().contains("same.txt"), "{err}");
     assert_eq!(fs::read(&dest).unwrap(), b"existing");
+}
+
+fn edit_opts() -> origami_core::edit::EditOptions {
+    origami_core::edit::EditOptions {
+        job_id: "t".into(),
+        password: None,
+        encoding: "auto".into(),
+    }
+}
+
+/// 手工拼 ZIP 用的条目：仅存储，各字节原样写入，用来构造 zip 库写不出的形式。
+#[derive(Default)]
+struct RawEntry {
+    name: Vec<u8>,
+    data: Vec<u8>,
+    flags: u16,
+    local_extra: Vec<u8>,
+    central_extra: Vec<u8>,
+    /// 数据之后的字节（data descriptor）。
+    tail: Vec<u8>,
+    /// 中央目录里的大小写成全 1，实际值由 `central_extra` 的 ZIP64 字段给出。
+    zip64: bool,
+}
+
+impl RawEntry {
+    fn crc(&self) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(&self.data);
+        crc.sum()
+    }
+
+    /// 本地头与中央目录头共有的部分：从标志位到扩展字段长度。
+    fn common(&self, extra: &[u8], in_central: bool) -> Vec<u8> {
+        let mut b = self.flags.to_le_bytes().to_vec();
+        b.extend(0u16.to_le_bytes()); // 仅存储
+        b.extend([0x44, 0x33, 0x55, 0x52]); // DOS 时间与日期
+        let deferred = !in_central && self.flags & 8 != 0;
+        b.extend(if deferred { 0 } else { self.crc() }.to_le_bytes());
+        let size = match (deferred, self.zip64) {
+            (_, true) => u32::MAX,
+            (true, _) => 0,
+            _ => self.data.len() as u32,
+        };
+        b.extend(size.to_le_bytes());
+        b.extend(size.to_le_bytes());
+        b.extend((self.name.len() as u16).to_le_bytes());
+        b.extend((extra.len() as u16).to_le_bytes());
+        b
+    }
+
+    /// 本地头 + 数据 + data descriptor。
+    fn local(&self) -> Vec<u8> {
+        let mut b = b"PK\x03\x04\x2d\x00".to_vec();
+        b.extend(self.common(&self.local_extra, false));
+        for part in [&self.name, &self.local_extra, &self.data, &self.tail] {
+            b.extend(part);
+        }
+        b
+    }
+
+    fn central(&self, offset: u32) -> Vec<u8> {
+        let mut b = b"PK\x01\x02\x2d\x03\x2d\x00".to_vec();
+        b.extend(self.common(&self.central_extra, true));
+        b.extend(4u16.to_le_bytes()); // 注释长度
+        b.extend([0, 0, 1, 0]); // 卷号、内部属性
+        b.extend((0o100_640u32 << 16).to_le_bytes());
+        b.extend(offset.to_le_bytes());
+        for part in [&self.name[..], &self.central_extra, b"note"] {
+            b.extend(part);
+        }
+        b
+    }
+
+    /// 带 `PK\x07\x08` 签名（可选）的 data descriptor。
+    fn descriptor(&self, signed: bool, wide: bool) -> Vec<u8> {
+        let mut b = if signed { b"PK\x07\x08".to_vec() } else { Vec::new() };
+        b.extend(self.crc().to_le_bytes());
+        for _ in 0..2 {
+            let size = (self.data.len() as u64).to_le_bytes();
+            b.extend(&size[..if wide { 8 } else { 4 }]);
+        }
+        b
+    }
+}
+
+fn write_raw_zip(dest: &Path, prefix: &[u8], entries: &[RawEntry]) {
+    let mut out = prefix.to_vec();
+    let mut central = Vec::new();
+    for e in entries {
+        central.extend(e.central(out.len() as u32));
+        out.extend(e.local());
+    }
+    let start = out.len() as u32;
+    out.extend(&central);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend((entries.len() as u16).to_le_bytes());
+    out.extend((entries.len() as u16).to_le_bytes());
+    out.extend((central.len() as u32).to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(7u16.to_le_bytes());
+    out.extend(b"archive");
+    fs::write(dest, out).unwrap();
+}
+
+/// 断言 `e` 在归档中逐字节未变：中央目录头只有偏移不同，且偏移处就是原来的本地数据。
+fn assert_raw_kept(archive: &Path, e: &RawEntry) {
+    let bytes = fs::read(archive).unwrap();
+    let want = e.central(0);
+    let what = String::from_utf8_lossy(&e.name).into_owned();
+    let at = bytes
+        .windows(want.len())
+        .position(|w| w[..42] == want[..42] && w[46..] == want[46..])
+        .unwrap_or_else(|| panic!("{what}: 中央目录头被改动"));
+    let offset = u32::from_le_bytes(bytes[at + 42..at + 46].try_into().unwrap()) as usize;
+    assert!(bytes[offset..].starts_with(&e.local()), "{what}: 本地条目被改动");
+}
+
+/// 编辑 ZipCrypto 加密的包后，保留条目仍带加密标记，用原密码能解开。
+#[test]
+fn zip_edit_keeps_zipcrypto() {
+    use origami_core::edit::{add_files, remove_entries};
+    use std::io::Write;
+    use zip::unstable::write::FileOptionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("enc.zip");
+    let mut w = zip::ZipWriter::new(fs::File::create(&dest).unwrap());
+    for name in ["a.txt", "b.txt"] {
+        let opts = zip::write::SimpleFileOptions::default()
+            .with_deprecated_encryption(b"pw")
+            .unwrap();
+        w.start_file(name, opts).unwrap();
+        w.write_all(name.repeat(50).as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+
+    let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+    add_files(&ctx(), &dest, &[added], "", &edit_opts()).unwrap();
+    remove_entries(&ctx(), &dest, &["b.txt".into()], &edit_opts()).unwrap();
+
+    let info = list(&dest, &list_opts(None)).unwrap();
+    let flags: Vec<_> = info.entries.iter().map(|e| (e.path.as_str(), e.encrypted)).collect();
+    assert_eq!(flags, [("a.txt", true), ("new.txt", false)]);
+    test_archive(&ctx(), &dest, "t", Some("pw".into()), LazyPasswords::none()).unwrap();
+    let out = tmp.path().join("out");
+    extract(&ctx(), &dest, &out, &extract_opts(Some("pw"), false)).unwrap();
+    assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "a.txt".repeat(50));
+}
+
+/// 文件名字节、扩展字段、各种 data descriptor、ZIP64 条目、自解压前缀与注释在编辑后都不变。
+#[test]
+fn zip_edit_keeps_entries_byte_for_byte() {
+    use origami_core::edit::{add_files, remove_entries};
+
+    let ut = [b"UT\x05\x00\x01".as_slice(), &(WINTER as i32).to_le_bytes()].concat();
+    let unknown = b"\xfe\xca\x03\x00abc".to_vec();
+    let mut entries = vec![RawEntry {
+        // "中文.txt" 的 GBK 字节，无 UTF-8 标记。
+        name: b"\xd6\xd0\xce\xc4.txt".to_vec(),
+        data: b"gbk".to_vec(),
+        local_extra: [ut.clone(), unknown.clone()].concat(),
+        central_extra: [ut, unknown].concat(),
+        ..Default::default()
+    }];
+    for (signed, wide) in [(true, false), (false, false), (true, true), (false, true)] {
+        // 空文件的 64 位描述符最容易误判成 32 位。
+        for data in ["", "streamed"] {
+            let mut e = RawEntry {
+                name: format!("dd-{signed}-{wide}-{}", data.len()).into_bytes(),
+                data: data.into(),
+                flags: 8,
+                ..Default::default()
+            };
+            e.tail = e.descriptor(signed, wide);
+            entries.push(e);
+        }
+    }
+    let sizes = [b"\x01\x00\x10\x00".as_slice(), &5u64.to_le_bytes(), &5u64.to_le_bytes()];
+    entries.push(RawEntry {
+        name: b"zip64.bin".to_vec(),
+        data: b"wide!".to_vec(),
+        local_extra: sizes.concat(),
+        central_extra: sizes.concat(),
+        zip64: true,
+        ..Default::default()
+    });
+    // 被删的条目放在最前，使其余条目的偏移全部改变。
+    entries.insert(0, RawEntry { name: b"gone".to_vec(), data: vec![7; 99], ..Default::default() });
+
+    for prefix in [&b""[..], b"MZ self-extracting stub"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("raw.zip");
+        write_raw_zip(&dest, prefix, &entries);
+        let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+        add_files(&ctx(), &dest, &[added], "", &edit_opts()).unwrap();
+        remove_entries(&ctx(), &dest, &["gone".into()], &edit_opts()).unwrap();
+
+        for e in &entries[1..] {
+            assert_raw_kept(&dest, e);
+        }
+        assert!(fs::read(&dest).unwrap().starts_with(prefix));
+        let info = list(&dest, &list_opts(None)).unwrap();
+        assert_eq!(info.entries.len(), entries.len()); // 删一个、加一个
+        assert_eq!(info.entries[0].path, "中文.txt");
+        assert_eq!(info.comment.as_deref(), Some("archive"));
+        test_archive(&ctx(), &dest, "t", None, LazyPasswords::none()).unwrap();
+    }
+}
+
+/// 中央目录记录的大小与实际数据对不上时必须报错，且不动原文件。
+#[test]
+fn zip_edit_refuses_untrustworthy_sizes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("bad.zip");
+    let entry = RawEntry {
+        name: b"big".to_vec(),
+        data: b"head".to_vec(),
+        flags: 8,
+        tail: vec![9; 1000], // 实际数据比记录的长（有的工具把超过 4 GiB 的大小截断）
+        ..Default::default()
+    };
+    write_raw_zip(&dest, b"", &[entry]);
+    let before = fs::read(&dest).unwrap();
+    let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+    let err = origami_core::edit::add_files(&ctx(), &dest, &[added], "", &edit_opts()).unwrap_err();
+    assert!(err.to_string().contains("无法安全编辑"), "{err}");
+    assert_eq!(fs::read(&dest).unwrap(), before);
+    // 临时文件也应清理掉，目录里只剩归档与待添加的文件。
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
 }

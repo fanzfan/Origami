@@ -14,6 +14,7 @@ pub mod passwords;
 pub mod preview;
 pub mod progress;
 pub mod volume;
+mod zipraw;
 
 pub use error::{Error, Result};
 pub use passwords::LazyPasswords;
