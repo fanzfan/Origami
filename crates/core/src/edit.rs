@@ -2,11 +2,12 @@ use crate::Error;
 use super::create::{self, CreateOptions, SourceFile};
 use super::extract::{self, selected, Ctx, ExtractOptions, Tracker};
 use super::{detect_format, sanitize_rel_path, Format};
-use crate::dostime;
 use crate::encoding::decode_name;
+use crate::zipraw;
 use anyhow::Context;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub struct EditOptions {
@@ -101,7 +102,7 @@ fn format_str(format: Format) -> &'static str {
     }
 }
 
-/// ZIP：原条目用 raw copy 重建到新文件（保留压缩方式与加密，无需密码），
+/// ZIP：保留条目逐字节复制到新文件（加密、文件名字节、扩展字段都不变，无需密码），
 /// 再追加新增文件，最后原子替换。
 fn edit_zip(
     ctx: &Ctx,
@@ -114,12 +115,28 @@ fn edit_zip(
     let mut ar = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))
         .context("打开 ZIP 失败")?;
 
-    // 新增文件覆盖同名旧条目。
-    let added_names: Vec<&str> = add.iter().map(|f| f.rel.as_str()).collect();
-    let mut keep: Vec<(usize, u64)> = Vec::new(); // (index, compressed size)
+    // 用户看到的名字以 zip 库的解析为准（它会处理 Unicode Path 扩展字段）。
+    let mut names: HashMap<u64, String> = HashMap::new();
     for i in 0..ar.len() {
         let e = ar.by_index_raw(i)?;
-        let name = decode_name(e.name_raw(), &opts.encoding);
+        names.insert(e.central_header_start(), decode_name(e.name_raw(), &opts.encoding));
+    }
+    let central_start = ar.central_directory_start();
+    let archive_offset = ar.offset();
+    let comment = ar.comment().to_vec();
+    let mut src = ar.into_inner();
+    let entries = zipraw::read_central_directory(&mut src, central_start, archive_offset)?;
+    let prefix = zipraw::prefix_len(&mut src, &entries, central_start)?;
+    let starts = zipraw::structure_starts(&entries, central_start);
+
+    // 新增文件覆盖同名旧条目。
+    let added_names: Vec<&str> = add.iter().map(|f| f.rel.as_str()).collect();
+    let mut keep = Vec::new();
+    for e in entries {
+        // 被同名条目遮住的重复条目不在 zip 库的列表里，直接解码原始名字。
+        let name = names
+            .remove(&e.position)
+            .unwrap_or_else(|| decode_name(e.name_raw(), &opts.encoding));
         let name_norm = name.trim_end_matches('/');
         if selected(remove, name_norm) && !remove.is_empty() {
             continue;
@@ -127,10 +144,10 @@ fn edit_zip(
         if added_names.iter().any(|a| *a == name_norm) {
             continue;
         }
-        keep.push((i, e.compressed_size()));
+        keep.push((name, e));
     }
 
-    let total: u64 = keep.iter().map(|(_, c)| c).sum::<u64>()
+    let total: u64 = keep.iter().map(|(_, e)| e.compressed_size).sum::<u64>()
         + add.iter().map(|f| f.size).sum::<u64>();
     let t = Tracker::new(ctx, &opts.job_id, total);
 
@@ -138,37 +155,56 @@ fn edit_zip(
         .prefix(".origami-edit-")
         .suffix(".zip")
         .tempfile_in(parent)?;
-    let mut w = zip::ZipWriter::new(BufWriter::new(tmp.reopen()?));
+    let mut w = BufWriter::new(tmp.reopen()?);
 
-    for &(i, csize) in &keep {
+    // 自解压包的可执行部分。
+    src.seek(SeekFrom::Start(0))?;
+    zipraw::copy_exact(&mut src, &mut w, prefix, |_| t.check())?;
+    let mut end = prefix;
+    let mut central = Vec::with_capacity(keep.len() + add.len());
+    for (name, mut e) in keep {
         t.check()?;
-        let e = ar.by_index_raw(i)?;
-        t.set_file(e.name());
-        // raw copy 会丢弃所有扩展字段。原条目带 UT 时间戳时，按它重算本地 DOS 时间，
-        // 否则在别的时区打的包，编辑后保留条目的时间会偏移。
-        match dostime::zip_ut_mtime(&e).and_then(dostime::unix_to_zip) {
-            Some(dt) => w.raw_copy_file_touch(e, dt, None)?,
-            None => w.raw_copy_file(e)?,
+        t.set_file(&name);
+        let boundary = zipraw::boundary_after(&starts, &e);
+        end += zipraw::copy_entry(&t, &mut src, &mut w, &mut e, boundary, end)?;
+        central.push(e);
+    }
+    drop(src);
+
+    if !add.is_empty() {
+        let copts = CreateOptions {
+            job_id: opts.job_id.clone(),
+            format: "zip".into(),
+            level: 6,
+            threads: 0,
+            method: String::new(),
+            password: opts.password.clone(),
+            volume_size: 0,
+            exclude_junk: false,
+        };
+        w.flush()?;
+        let section = zipraw::Section::new(w.into_inner()?, end)?;
+        let mut zw = zip::ZipWriter::new(BufWriter::new(section));
+        for f in add {
+            t.check()?;
+            create::zip_write_file_streamed(&t, &mut zw, f, &copts)?;
         }
-        t.add(csize)?;
+        // 新增部分此时自成一个 ZIP：取出它的中央目录，与保留条目的合并后写回原处。
+        let ar = zip::ZipArchive::new(BufReader::new(zw.finish()?.into_inner()?))?;
+        let (start, offset) = (ar.central_directory_start(), ar.offset());
+        let mut section = ar.into_inner();
+        let mut added = zipraw::read_central_directory(&mut section, start, offset)?;
+        zipraw::rebase(&mut added, end)?;
+        central.append(&mut added);
+        end += start;
+        let mut file = section.into_inner().into_inner();
+        file.set_len(end)?;
+        file.seek(SeekFrom::Start(end))?;
+        w = BufWriter::new(file);
     }
-
-    let copts = CreateOptions {
-        job_id: opts.job_id.clone(),
-        format: "zip".into(),
-        level: 6,
-        threads: 0,
-        method: String::new(),
-        password: opts.password.clone(),
-        volume_size: 0,
-        exclude_junk: false,
-    };
-    for f in add {
-        t.check()?;
-        create::zip_write_file_streamed(&t, &mut w, f, &copts)?;
-    }
-    w.finish()?.flush()?;
-    drop(ar);
+    zipraw::write_central_directory(&mut w, end, &central, &comment)?;
+    w.flush()?;
+    drop(w);
 
     tmp.persist(archive_path)
         .map_err(|e| anyhow::anyhow!("替换原文件失败: {}", e.error))?;
