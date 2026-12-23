@@ -17,7 +17,8 @@ fn finder_workflows_are_valid_plists() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    assert_eq!(workflows.len(), 3, "expected 3 workflows: {workflows:?}");
+    let expected = origami_lib::services::SERVICES.len();
+    assert_eq!(workflows.len(), expected, "expected {expected} workflows: {workflows:?}");
 
     for wf in &workflows {
         for name in ["Info.plist", "document.wflow"] {
@@ -30,7 +31,7 @@ fn finder_workflows_are_valid_plists() {
             assert!(st.success(), "invalid plist: {p:?}");
         }
         let wflow = std::fs::read_to_string(wf.join("Contents/document.wflow")).unwrap();
-        assert!(wflow.contains("origami://create?format="));
+        assert!(wflow.contains("origami://create?format=") || wflow.contains("origami://extract?mode="));
         assert!(wflow.contains("runWorkflowAsService") || wf.join("Contents/Info.plist").exists());
     }
 
