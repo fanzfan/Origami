@@ -6,20 +6,21 @@
 
 use crate::dialogs;
 use crate::i18n::{explain_error, tr, tr_count, tr_with};
+use crate::icons::UiIcon;
 use crate::jobs::{self, Job, JobError, JobKind};
 use crate::model::{AppAction, LoadedArchive, ToastKind};
 use crate::settings::AppSettings;
 use crate::shell::actions::OpenSettings;
 use crate::shell::assets::LOGO;
 use crate::shell::progress::{render_task_card, TaskCard, Tone};
+use crate::style::ControlShape;
 use crate::theme::palette;
 use crate::toast;
 use crate::views::browser::ArchiveBrowser;
 use crate::views::explorer::FileExplorer;
 use crate::views::welcome::Welcome;
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, Sizable, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, TitleBar};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use origami_core::Ctx;
@@ -31,7 +32,7 @@ struct ActiveJob {
     job: Job,
     /// 进度层标题（“正在解压…”等）。
     title: String,
-    icon: IconName,
+    icon: UiIcon,
 }
 
 pub struct OrigamiWindow {
@@ -149,6 +150,15 @@ impl OrigamiWindow {
                 self.browse(Some(path), window, cx);
             }
             AppAction::CwdChanged(cwd) => self.archive_cwd = cwd,
+            AppAction::DragNeedsPassword => self.ask_password(window, cx, |this, pw, window, cx| {
+                if let Some(a) = &mut this.archive {
+                    a.password = Some(pw.clone());
+                }
+                if let Some(b) = &this.browser {
+                    b.update(cx, |b, _| b.set_password(pw));
+                }
+                this.toast(ToastKind::Info, tr("app.info.dragPasswordSaved"), window, cx);
+            }),
             AppAction::Toast(kind, text) => toast::push(window, cx, kind, text),
         }
     }
@@ -424,9 +434,9 @@ impl OrigamiWindow {
         let subject = self.archive.as_ref().map(|a| file_name(&a.path)).unwrap_or_default();
         let job = jobs::spawn(kind, subject, work);
         let icon = match kind {
-            JobKind::Extract => IconName::PackageOpen,
-            JobKind::Compress => IconName::Archive,
-            JobKind::Test => IconName::ShieldCheck,
+            JobKind::Extract => UiIcon::Extract,
+            JobKind::Compress => UiIcon::Archive,
+            JobKind::Test => UiIcon::Verify,
         };
         self.job = Some(ActiveJob { job: job.clone(), title: tr(title_key), icon });
         cx.notify();
@@ -696,7 +706,6 @@ impl OrigamiWindow {
         );
     }
 
-    /// 把单个条目解压到缓存目录，再用系统默认程序打开（同 Tauri 版 `extract_entry_to_temp`）。
     /// 解压单个条目到缓存目录再交给系统默认程序（同 Tauri 版 `extract_entry_to_temp`）。
     /// 走 `start_job`：有进度层和取消，任务进行中不会再起第二个（连点两次不会并行解到同一目录）。
     fn open_external(&mut self, entry: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -788,8 +797,7 @@ impl OrigamiWindow {
         cx.notify();
     }
 
-    /// 窗口底色的不透明度：材质生效时留一层 88% 的底色（同 Tauri 版 `.app` 的 CSS），否则不透明。
-    /// 亚克力的色调透明度已由平台模块施加在窗口上，这里不再叠加。
+    /// 窗口底色的不透明度，各材质的取值见平台模块。
     fn surface_alpha(cx: &App) -> f32 {
         crate::platform::material::root_background_alpha(AppSettings::get(cx))
     }
@@ -816,7 +824,8 @@ impl OrigamiWindow {
         TitleBar::new()
             .h(crate::style::TITLE_BAR_HEIGHT)
             .bg(p.bg.opacity(0.0))
-            .border_color(p.border.opacity(0.5))
+            // Tauri 版标题栏没有底边线。
+            .border_color(p.border.opacity(0.0))
             .child(
                 h_flex()
                     .flex_1()
@@ -851,10 +860,10 @@ impl OrigamiWindow {
             tr("app.title.settingsShortcutOther")
         };
         // Button 渲染时会用自身尺寸覆盖图标尺寸（图标 = 按钮边长 × 0.75），直接给 Icon
-        // 设尺寸不生效；这里按目标图标尺寸反推按钮边长：20px 图标对应约 27px 见方的按钮。
-        const ICON: f32 = 20.;
-        let tool = |id: &'static str, icon: IconName, tip: String| {
-            Button::new(id).ghost().icon(Icon::new(icon)).with_size(px(ICON / 0.75)).tooltip(tip)
+        // 设尺寸不生效；这里按 16px 图标反推 `with_size`，再把外框定成 Tauri 版的 34×30。
+        const ICON: f32 = 16.;
+        let tool = |id: &'static str, icon: UiIcon, tip: String| {
+            Button::new(id).ghost().icon(icon).with_size(px(ICON / 0.75)).w(px(34.)).h(px(30.)).rounded(px(8.)).tooltip(tip)
         };
         h_flex()
             .id("title-actions")
@@ -862,12 +871,13 @@ impl OrigamiWindow {
             .flex_none()
             .h_full()
             .items_center()
-            .gap_1()
+            .gap(px(8.))
             .when(self.archive.is_some(), |d| {
                 d.child(
                     Button::new("close-archive")
                         .ghost()
-                        .icon(Icon::new(IconName::X))
+                        .control_small()
+                        .icon(UiIcon::Close)
                         .label(tr("app.title.closeArchive"))
                         .disabled(self.busy())
                         .on_click(cx.listener(|this, _, _, cx| this.close_archive(cx))),
@@ -877,26 +887,27 @@ impl OrigamiWindow {
                 d.child(
                     Button::new("go-home")
                         .ghost()
-                        .icon(Icon::new(IconName::House))
+                        .control_small()
+                        .icon(UiIcon::Home)
                         .label(tr("app.title.home"))
                         .tooltip(tr("app.title.returnHome"))
                         .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
                 )
             })
             .child(
-                tool("shell-integration", IconName::SquareMenu, tr("app.title.shellIntegration"))
+                tool("shell-integration", UiIcon::Integration, tr("app.title.shellIntegration"))
                     .on_click(|_, window, cx| dialogs::shell_integration::open(window, cx)),
             )
             .child(
-                tool("file-assoc", IconName::Link, tr("app.title.fileAssociations"))
+                tool("file-assoc", UiIcon::Link, tr("app.title.fileAssociations"))
                     .on_click(|_, window, cx| dialogs::file_assoc::open(window, cx)),
             )
             .child(
-                tool("password-manager", IconName::KeyRound, tr("app.title.passwordManager"))
+                tool("password-manager", UiIcon::Key, tr("app.title.passwordManager"))
                     .on_click(|_, window, cx| dialogs::password_manager::open(window, cx)),
             )
             .child(
-                tool("settings", IconName::Settings, settings_tip)
+                tool("settings", UiIcon::Settings, settings_tip)
                     .on_click(|_, window, cx| dialogs::settings_dialog::open(window, cx)),
             )
     }
@@ -932,7 +943,7 @@ impl OrigamiWindow {
                     .bg(p.bg_elev)
                     .shadow(crate::style::overlay_shadow(&p))
                     .text_color(p.accent_text)
-                    .child(Icon::new(if adding { IconName::Plus } else { IconName::FolderArchive }).with_size(px(30.)))
+                    .child(if adding { UiIcon::Add } else { UiIcon::FolderArchive }.icon().size(px(30.)))
                     .child(div().text_center().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(text)),
             )
     }
@@ -950,7 +961,7 @@ impl OrigamiWindow {
             file: String::new(),
             button: Some(
                 Button::new("cancel-job")
-                    .small()
+                    .control_small()
                     .label(tr("common.cancel"))
                     .disabled(cancelling)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))

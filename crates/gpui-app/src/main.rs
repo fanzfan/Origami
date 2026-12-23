@@ -7,6 +7,7 @@
 //! - `origami-gpui --compress=zip|7z|tar|tar.gz|… <文件…>`：同上，压缩成一个归档；
 //! - `--extract=ask` / `--compress=ask`（或不带值的 `--extract` / `--compress`）：
 //!   弹出独立的解压 / 压缩设置窗口；
+//! - macOS 上访达的打开请求和深链不走命令行，见 `open_urls.rs`；
 //! - 也接受 `origami://create|extract?format=…&mode=…&p=<base64url 路径>` 深链。
 
 // 发布版不弹控制台窗口。
@@ -15,11 +16,13 @@
 mod ask;
 mod dialogs;
 mod i18n;
+mod icons;
 mod instance;
 mod jobs;
 mod main_window;
 mod mini;
 mod model;
+mod open_urls;
 mod paths;
 mod platform;
 mod settings;
@@ -178,6 +181,7 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: None,
         }),
+        app_owns_titlebar_drag: true,
         is_resizable: false,
         is_minimizable: true,
         app_id: Some("dev.vela.origami".into()),
@@ -187,6 +191,8 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
         let view = cx.new(|cx| {
             let mut view = MiniWindow::new(tasks, cx);
             view.observe_appearance(window, cx);
+            // macOS：小窗是一张卡片，不显示红绿灯（其他平台为空操作）。
+            crate::platform::hide_native_titlebar(window);
             // 铺满整窗的卡片：Win11 描边染成卡片色并保持圆角（同 Tauri 版迷你窗）。
             platform::material::set_border_color(theme::palette(cx).bg_elev, window);
             view
@@ -210,6 +216,8 @@ struct Dispatcher {
     mini: Option<WeakEntity<MiniWindow>>,
     /// 其他进程转发来的参数（单实例）。
     inbox: Option<instance::Inbox>,
+    /// macOS 以 URL 形式交来的打开请求。
+    opened: open_urls::OpenUrls,
     /// 已经请求打开、但还没出现在 `cx.windows()` 里的窗口数。
     opening: usize,
     /// 已安排稍后重新判断是否退出（等后台保存密码）。
@@ -331,9 +339,11 @@ pub fn open_tracked_window<V: Render>(
     .detach();
 }
 
-/// 处理其他进程转发来的参数。
+/// 处理其他进程转发来的参数，以及 macOS 交来的打开请求。
 fn drain_inbox(cx: &mut App) {
-    let got = cx.default_global::<Dispatcher>().inbox.as_ref().map(|i| i.take()).unwrap_or_default();
+    let d = cx.default_global::<Dispatcher>();
+    let mut got = d.inbox.as_ref().map(|i| i.take()).unwrap_or_default();
+    got.extend(d.opened.take());
     got.iter().for_each(|args| dispatch(parse_args(args), cx));
 }
 
@@ -365,12 +375,59 @@ fn quit_if_idle(cx: &mut App) {
         }
         return;
     }
-    let pending = d.inbox.as_ref().map(|i| i.begin_shutdown()).unwrap_or_default();
+    let mut pending = d.opened.take();
+    // 还有打开请求就不退出，单实例也继续应答。
+    if pending.is_empty() {
+        pending = d.inbox.as_ref().map(|i| i.begin_shutdown()).unwrap_or_default();
+    }
     if pending.is_empty() {
         cx.quit();
         return;
     }
     pending.iter().for_each(|args| dispatch(parse_args(args), cx));
+}
+
+/// 菜单里的“退出”（⌘Q）：关掉所有窗口，其余交给 [`quit_if_idle`]，
+/// 正在后台保存的密码会先存完。
+#[cfg(target_os = "macos")]
+pub fn request_quit(cx: &mut App) {
+    cx.defer(|cx| {
+        for w in cx.windows() {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+        cx.defer(quit_if_idle);
+    });
+}
+
+/// 已经有窗口，或马上会有。
+#[cfg(target_os = "macos")]
+fn has_or_expects_window(cx: &mut App) -> bool {
+    if !cx.windows().is_empty() {
+        return true;
+    }
+    let d = cx.default_global::<Dispatcher>();
+    d.flush_scheduled || d.opening > 0
+}
+
+/// macOS 不带参数启动时，稍等一下系统的打开请求再决定要不要显示主窗口：
+/// 双击文件或点 Finder 菜单引起的冷启动，命令行也是空的，请求随后才以 URL 送到。
+#[cfg(target_os = "macos")]
+fn open_main_unless_urls_arrive(cx: &mut App) {
+    const GRACE: Duration = Duration::from_millis(200);
+    drain_inbox(cx);
+    if has_or_expects_window(cx) {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(GRACE).await;
+        cx.update(|cx| {
+            drain_inbox(cx);
+            if !has_or_expects_window(cx) {
+                dispatch(Launch::Main(Vec::new()), cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// 打开请求：主窗口已在就交给它并提到前面，否则新开一个。
@@ -405,27 +462,50 @@ fn main() {
         instance::Role::Primary(inbox) => inbox,
     };
     let launch = parse_args(&args);
-    gpui_kit::application()
-        .with_assets(shell::assets::AppAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            shell::actions::init(cx);
-            // 读设置并应用语言 / 主题 / 字体 / 缩放。
-            settings::AppSettings::init(cx);
-            cx.default_global::<Dispatcher>().inbox = Some(inbox);
-            // 何时退出由 `quit_if_idle` 决定：GPUI 默认在非 macOS 上最后一个窗口关闭就立即退出，
-            // 不管还有没有已应答的转发、合并中的请求或正在打开的窗口。
-            cx.set_quit_mode(QuitMode::Explicit);
-            cx.on_window_closed(|cx, _| quit_if_idle(cx)).detach();
-            dispatch(launch, cx);
-            cx.activate(true);
-            // 其他进程转发来的参数（单实例）。
-            cx.spawn(async move |cx: &mut AsyncApp| loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                cx.update(drain_inbox);
-            })
-            .detach();
+    let app = gpui_kit::application().with_assets(shell::assets::AppAssets);
+    let opened = open_urls::OpenUrls::default();
+    #[cfg(target_os = "macos")]
+    {
+        let queue = opened.clone();
+        app.on_open_urls(move |urls| queue.push(urls));
+        // 没有可见窗口时点 Dock 图标。
+        app.on_reopen(|cx| {
+            // 主窗口正在打开时不要再开一个。
+            if !cx.windows().is_empty() || !has_or_expects_window(cx) {
+                open_in_main(Vec::new(), cx);
+            }
         });
+    }
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        shell::actions::init(cx);
+        // 读设置并应用语言 / 主题 / 字体 / 缩放。
+        settings::AppSettings::init(cx);
+        #[cfg(target_os = "macos")]
+        shell::menu::init(cx);
+        let d = cx.default_global::<Dispatcher>();
+        d.inbox = Some(inbox);
+        d.opened = opened;
+        // 何时退出由 `quit_if_idle` 决定：GPUI 默认在非 macOS 上最后一个窗口关闭就立即退出，
+        // 不管还有没有已应答的转发、合并中的请求或正在打开的窗口。
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.on_window_closed(|cx, _| quit_if_idle(cx)).detach();
+        #[cfg(target_os = "macos")]
+        if launch == Launch::Main(Vec::new()) {
+            open_main_unless_urls_arrive(cx);
+        } else {
+            dispatch(launch, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        dispatch(launch, cx);
+        cx.activate(true);
+        // 其他进程转发来的参数（单实例）。
+        cx.spawn(async move |cx: &mut AsyncApp| loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            cx.update(drain_inbox);
+        })
+        .detach();
+    });
 }
 
 #[cfg(test)]

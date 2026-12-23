@@ -175,7 +175,14 @@ pub fn apply_theme(s: &Settings, cx: &mut App) {
         // Tauri 版按钮、输入框 10px 圆角，对话框 16px。
         t.radius = crate::style::CONTROL_RADIUS;
         t.radius_lg = px(16.);
+        // Tauri 版的滚动条在内容超出时一直可见，用户看得出下面还有内容。
+        t.scrollbar_mode = gpui_kit::base::ScrollbarMode::Always;
     });
+    // 组件库的窗口根节点会用这个 token 先铺一层不透明底色，把云母 / 亚克力整个盖住。
+    // 各窗口的底色都由自己的根视图画（见 `material::root_background_alpha`），这里改成透明。
+    // 不能写进上面的闭包：`Theme::update` 会把 token 的改动同步回 `colors.background`，
+    // 而输入框、色调计算仍要用那个实色。
+    Theme::global_mut(cx).tokens.background = gpui_kit::transparent_black().into();
 }
 
 fn apply_palette(t: &mut ThemeColor, p: &Palette) {
@@ -194,8 +201,9 @@ fn apply_palette(t: &mut ThemeColor, p: &Palette) {
     t.caret = p.accent;
     t.muted = p.bg_hover;
     t.muted_foreground = p.text_dim;
-    t.accent = p.bg_hover;
-    t.accent_foreground = p.text;
+    // 菜单项、下拉项的高亮（`.ctxmenu button:hover`）。
+    t.accent = p.accent_soft;
+    t.accent_foreground = p.accent_text;
     t.link = p.accent_text;
     t.link_hover = p.accent;
     t.link_active = p.accent;

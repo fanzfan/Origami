@@ -6,6 +6,7 @@
 //! 对外只暴露统一门面，不支持的平台返回安全默认值：
 //! - [`auth`]：`available` / `authenticate`（展示明文密码前的系统认证）；
 //! - [`shell_menu`]：`supported` / `installed` / `install` / `uninstall`；
+//! - [`file_icon`]：列表里的系统文件图标（仅 macOS）；
 //! - [`assoc`]：`supported` / `list` / `set`；
 //! - [`material`]：`apply` / `root_background_alpha`；
 //! - [`passwords`]：密码库（索引与 Tauri 版共用）。
@@ -13,6 +14,7 @@
 //! `#[path]` 以本文件所在目录（`crates/gpui-app/src/platform/`）为基准。
 pub mod assoc;
 pub mod auth;
+pub mod file_icon;
 pub mod material;
 pub mod passwords;
 pub mod shell_menu;
@@ -40,6 +42,10 @@ mod winmat;
 #[cfg(target_os = "macos")]
 #[path = "../../../../src-tauri/src/macassoc.rs"]
 mod macassoc;
+
+#[cfg(target_os = "macos")]
+#[path = "../../../../src-tauri/src/sysicon.rs"]
+mod sysicon;
 
 #[cfg(target_os = "macos")]
 #[path = "../../../../src-tauri/src/services.rs"]
@@ -80,4 +86,13 @@ pub fn window_hwnd(window: &gpui_kit::Window) -> Option<isize> {
         let _ = window;
         None
     }
+}
+
+/// 隐藏 macOS 的系统标题栏和红绿灯，窗口仍可缩放、有圆角（自带标题带或整窗卡片的小窗用）。
+/// 其他平台由窗口选项决定，这里不做事。
+pub fn hide_native_titlebar(window: &gpui_kit::Window) {
+    #[cfg(target_os = "macos")]
+    window.set_native_titlebar_visibility(false);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
 }

@@ -10,10 +10,12 @@ pub mod ui;
 use crate::i18n::{tr, tr_count};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{v_flex, ActiveTheme, Disableable, IconName, WindowExt};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{v_flex, Disableable, WindowExt};
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::icons::UiIcon;
+use crate::style::{BrandButton, ControlShape};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -40,6 +42,8 @@ pub struct ExtractForm {
     entry_count: usize,
     dest: Entity<InputState>,
     smart: bool,
+    /// 铺满父元素（ask 窗口）；对话框里为 false。
+    pub fill: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -54,7 +58,7 @@ impl ExtractForm {
             InputEvent::PressEnter { .. } => this.confirm(cx),
             _ => cx.notify(),
         });
-        Self { archive, entry_count, dest, smart: true, _subs: vec![sub] }
+        Self { archive, entry_count, dest, smart: true, fill: true, _subs: vec![sub] }
     }
 
     pub fn archive(&self) -> &Path {
@@ -100,7 +104,7 @@ impl ExtractForm {
 }
 
 impl Render for ExtractForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if self.entry_count > 0 {
             tr_count("extractDialog.selected", self.entry_count as u64, &[])
         } else {
@@ -109,29 +113,30 @@ impl Render for ExtractForm {
         let archive_name = ui::file_name(&self.archive);
         let archive_path = self.archive.to_string_lossy().to_string();
         let can_start = !self.dest_value(cx).is_empty();
-        let theme = cx.theme();
-        let (border, bg, muted) = (theme.border, theme.secondary, theme.muted_foreground);
-
+        let p = crate::theme::palette(cx);
         let dest_row = gpui_kit::component::h_flex()
-            .gap_2()
-            .child(div().flex_1().min_w_0().child(Input::new(&self.dest)))
+            .gap(px(10.))
+            .child(div().flex_1().min_w_0().child(ui::input(&self.dest, cx)))
             .child(
                 Button::new("extract-browse")
-                    .outline()
-                    .icon(IconName::FolderOpen)
+                    .control()
+                    .icon(UiIcon::FolderOpen)
                     .label(tr("extractDialog.browse"))
                     .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
             );
 
+        // `.smart-option`
         let smart = gpui_kit::component::h_flex()
+            .id("extract-smart-option")
             .items_start()
-            .gap_2p5()
-            .px_3()
-            .py_2p5()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(11.))
             .rounded(px(12.))
             .border_1()
-            .border_color(border)
-            .bg(bg.opacity(0.5))
+            .border_color(p.border)
+            .bg(p.bg_elev.blend(p.bg.opacity(0.52)))
+            .hover(|s| s.bg(p.bg_hover).border_color(crate::style::tinted_border(&p, 0.45)))
             .child(
                 div().pt_0p5().child(
                     Checkbox::new("extract-smart")
@@ -150,38 +155,39 @@ impl Render for ExtractForm {
                     .gap_0p5()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_smart(cx)))
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(tr("extractDialog.smart")))
-                    .child(div().text_xs().text_color(muted).child(tr("extractDialog.smartHint"))),
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(tr("extractDialog.smart")))
+                    .child(div().text_size(px(11.)).line_height(relative(1.4)).text_color(p.text_dim).child(tr("extractDialog.smartHint"))),
             );
 
-        v_flex()
-            .gap_3()
-            .child(ui::header(
-                IconName::FolderOpen,
-                Some(tr("extractDialog.eyebrow")),
-                title,
-                Some(tr("extractDialog.description")),
-                cx,
-            ))
-            .child(ui::source_card(IconName::File, tr("extractDialog.source"), archive_name, archive_path, cx))
+        let body = v_flex()
+            .child(ui::source_card(UiIcon::FileArchive, tr("extractDialog.source"), archive_name, archive_path, cx))
             .child(ui::field(tr("extractDialog.destination"), dest_row, cx))
-            .child(smart)
-            .child(
-                ui::footer(cx)
-                    .child(
-                        Button::new("extract-cancel")
-                            .label(tr("common.cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ExtractFormEvent::Cancel))),
-                    )
-                    .child(
-                        Button::new("extract-start")
-                            .primary()
-                            .label(tr("extractDialog.start"))
-                            .disabled(!can_start)
-                            .brand_compact(can_start, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                    ),
-            )
+            .child(smart);
+        let footer = vec![
+            Button::new("extract-cancel")
+                .control()
+                .min_w(px(96.))
+                .label(tr("common.cancel"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ExtractFormEvent::Cancel)))
+                .into_any_element(),
+            Button::new("extract-start")
+                .primary()
+                .control()
+                .min_w(px(96.))
+                .icon(UiIcon::Extract)
+                .label(tr("extractDialog.start"))
+                .disabled(!can_start)
+                .brand(can_start, cx)
+                .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                .into_any_element(),
+        ];
+        Modal::new(title, cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ExtractFormEvent::Cancel)))
+            .icon(UiIcon::Extract)
+            .eyebrow(tr("extractDialog.eyebrow"))
+            .description(tr("extractDialog.description"))
+            .compact()
+            .fill(self.fill)
+            .render(body, footer, window, cx)
     }
 }
 
@@ -194,6 +200,7 @@ pub fn open(
     cx: &mut App,
 ) {
     let form = cx.new(|cx| ExtractForm::new(archive, entry_count, window, cx));
+    form.update(cx, |f, _| f.fill = false);
     let on_confirm = Rc::new(on_confirm);
     window
         .subscribe(&form, cx, move |_, ev: &ExtractFormEvent, window, cx| match ev {

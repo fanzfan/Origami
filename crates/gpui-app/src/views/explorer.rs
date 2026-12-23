@@ -13,13 +13,15 @@
 //! Enter 打开、Esc 取消选择、Ctrl/⌘+A 全选。
 //! 地址栏平时显示面包屑，点击空白处切换为可编辑输入框，回车跳转、Esc / 失焦取消。
 //!
-//! 未移植：把真实文件拖出到应用外（GPUI 尚无发起系统原生拖放的接口）。
+//! 拖出到应用外只在 macOS 上启用。GPUI 0.3 的 `external_drag_payload` 在 macOS 与
+//! Linux Wayland 上已实现，官方的 Windows 后端还没有，需要自己调 `SHDoDragDrop`。
 
 mod fs;
 
 pub use fs::{DirListing, FsEntry};
 
 use crate::i18n::{tr, tr_count, tr_with};
+use crate::icons::UiIcon;
 use crate::model::{AppAction, ToastKind};
 use fs::SortKey;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -64,6 +66,9 @@ pub struct FileExplorer {
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
+
+/// 拖动的值：按下的行号。实际拖哪些由当时的选中项决定。
+struct FsDrag(usize);
 
 impl EventEmitter<AppAction> for FileExplorer {}
 
@@ -223,6 +228,21 @@ impl FileExplorer {
         }
     }
 
+    /// 开始拖动第 `ix` 行：未选中则先选中它。返回跟随指针的文字。
+    fn begin_drag_out(&mut self, ix: usize, cx: &mut Context<Self>) -> SharedString {
+        self.ensure_selected(ix, cx);
+        let mut names = self.rows.iter().filter(|r| self.selected.contains(&r.path)).map(|r| &r.name);
+        match (names.next(), names.count()) {
+            (Some(one), 0) => one.clone().into(),
+            (_, more) => tr_count("app.drag.items", more as u64 + 1, &[]).into(),
+        }
+    }
+
+    fn drag_out_payload(&self) -> ExternalDragPayload {
+        let picked = self.rows.iter().filter(|r| self.selected.contains(&r.path));
+        ExternalDragPayload::Files(FileDragPaths::new(picked.map(|r| (r.path.clone().into(), r.is_dir))))
+    }
+
     /// 选中项（按列表顺序）。
     fn selected_paths(&self) -> Vec<String> {
         self.rows.iter().filter(|r| self.selected.contains(&r.path)).map(|r| r.path.clone()).collect()
@@ -340,7 +360,7 @@ impl FileExplorer {
                 Button::new("fs-up")
                     .small()
                     .control()
-                    .icon(IconName::ArrowUp)
+                    .icon(UiIcon::Up)
                     .label(tr("gpui.explorer.up"))
                     .tooltip(tr("gpui.explorer.upTooltip"))
                     .disabled(self.listing.parent.is_none())
@@ -352,7 +372,7 @@ impl FileExplorer {
                     .primary()
                     .control()
                     .brand(count > 0, cx)
-                    .icon(IconName::FolderClosed)
+                    .icon(UiIcon::FolderArchive)
                     .label(compress_label)
                     .tooltip(tr("gpui.explorer.compressTooltip"))
                     .disabled(count == 0)
@@ -384,7 +404,7 @@ impl FileExplorer {
             .flex_none()
             .mx(px(14.))
             .mb(px(10.))
-            .min_h(px(36.))
+            .min_h(px(40.))
             .px(px(10.))
             .gap(px(2.))
             .rounded(px(11.))
@@ -427,7 +447,7 @@ impl FileExplorer {
                     .text_color(if i == last { fg } else { muted })
                     .when(i == last, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .hover(move |s| s.bg(hover))
-                    .when(is_this_pc, |d| d.child(Icon::new(IconName::HardDrive).small()))
+                    .when(is_this_pc, |d| d.child("💻"))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -477,8 +497,7 @@ impl FileExplorer {
             .rounded_t(px(13.))
             .border_b_1()
             .border_color(theme.border)
-            // 名称列标题与行里的文件名对齐（图标 18px + 间距 8px）。
-            .child(cell("fs-h-name", SortKey::Name, tr("gpui.explorer.column.name")).flex_1().min_w_0().pl(px(26.)))
+            .child(cell("fs-h-name", SortKey::Name, tr("gpui.explorer.column.name")).flex_1().min_w_0())
             .child(cell("fs-h-size", SortKey::Size, tr("gpui.explorer.column.size")).w(px(SIZE_W)).text_right().pr_4())
             .child(cell("fs-h-mtime", SortKey::Mtime, tr("gpui.explorer.column.modified")).w(px(DATE_W)))
     }
@@ -506,7 +525,7 @@ impl FileExplorer {
                         .border_b_1()
                         .border_color(row_border)
                         .hover(|s| s.bg(hover_bg))
-                        .child(Icon::new(IconName::ArrowUp).size(px(18.)).text_color(muted))
+                        .child(UiIcon::Up.icon().size(px(18.)).text_color(accent))
                         .child("..")
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             if ev.click_count() >= 2 {
@@ -521,22 +540,29 @@ impl FileExplorer {
             let Some(r) = self.rows.get(ix) else { continue };
             let selected = self.selected.contains(&r.path);
             let is_drive = r.is_dir && self.listing.path.is_empty();
-            let archive = !r.is_dir && fs::is_archive(&r.name);
             let icon = if is_drive {
-                Icon::new(IconName::HardDrive).text_color(muted)
-            } else if r.is_dir {
-                Icon::new(IconName::Folder).text_color(accent)
-            } else if archive {
-                Icon::new(IconName::Inbox).text_color(accent)
+                Icon::new(IconName::HardDrive).size(px(18.)).flex_none().text_color(muted).into_any_element()
             } else {
-                Icon::new(IconName::File).text_color(muted)
+                let fallback = if r.is_dir { UiIcon::Folder } else { UiIcon::File }.icon().text_color(accent);
+                crate::style::file_icon(&r.name, r.is_dir, fallback, cx)
             };
             let row_path = r.path.clone();
             let entry = r.clone();
             let menu_owner = weak.clone();
+            let (drag_owner, payload_owner) = (weak.clone(), weak.clone());
             out.push(
                 h_flex()
                     .id(("fs-row", ix))
+                    // 已经是真实文件，指针离开窗口时直接交给系统。
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_drag(FsDrag(ix), move |drag, _, _, cx| {
+                            let label = drag_owner.update(cx, |this, cx| this.begin_drag_out(drag.0, cx)).unwrap_or_default();
+                            cx.new(|_| crate::style::DragGhost(label))
+                        })
+                        .external_drag_payload(move |_: &FsDrag, _, cx| {
+                            payload_owner.update(cx, |this, _| this.drag_out_payload()).ok()
+                        })
+                    })
                     .w_full()
                     .h(px(ROW_H))
                     .relative()
@@ -565,7 +591,7 @@ impl FileExplorer {
                             this.click_row(ix, ev.modifiers(), cx);
                         }
                     }))
-                    .child(icon.size(px(18.)).flex_none())
+                    .child(icon)
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(r.name.clone()))
                     .child(
                         div()

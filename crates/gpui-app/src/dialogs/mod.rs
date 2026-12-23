@@ -3,6 +3,7 @@
 pub mod create;
 pub mod extract;
 pub mod file_assoc;
+pub mod modal;
 pub mod password_manager;
 pub mod password_prompt;
 pub mod settings_dialog;

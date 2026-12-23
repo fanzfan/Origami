@@ -213,7 +213,12 @@ impl AppSettings {
 /// 由主窗口观察本全局的变化后调 `platform::material::apply`（见 `main_window`）。
 pub fn apply(cx: &mut App) {
     let s = AppSettings::get(cx).clone();
+    let before = crate::i18n::lang();
     crate::i18n::set_language(&s.language);
+    // 菜单栏文字跟随界面语言（只在语言变化时重建，拖动滑块每一步都会走到这里）。
+    if cfg!(target_os = "macos") && crate::i18n::lang() != before {
+        crate::shell::refresh_menus(cx);
+    }
     crate::theme::apply_theme(&s, cx);
     cx.refresh_windows();
 }

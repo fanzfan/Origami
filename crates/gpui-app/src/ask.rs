@@ -14,10 +14,13 @@ use crate::dialogs::extract::ui;
 use crate::dialogs::extract::{ExtractForm, ExtractFormEvent};
 use crate::dialogs::password_prompt;
 use crate::i18n::{explain_error, tr, tr_with};
-use crate::jobs::{self, human_size, Job, JobError, JobKind};
+use crate::icons::UiIcon;
+use crate::jobs::{self, Job, JobError, JobKind};
 use crate::settings::AppSettings;
+use crate::shell::progress::{render_task_card, TaskCard, Tone};
+use crate::style::{ControlShape, DragsWindow};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, Sizable};
+use gpui_kit::component::Disableable;
 use gpui_kit::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -54,7 +57,8 @@ impl Layout {
     fn size(self) -> (f32, f32) {
         match self {
             Layout::Extract => (520., 430.),
-            Layout::Create => (520., 720.),
+            // 比 Tauri 版高一点：这里的行高取整后内容多出几像素，720 会让滚动条常驻。
+            Layout::Create => (520., 732.),
             Layout::Progress => (480., 190.),
             Layout::Password => (480., 360.),
             Layout::Error => (480., 300.),
@@ -349,117 +353,61 @@ impl AskWindow {
         }
     }
 
+    /// 进度卡片与主窗口、小窗共用（`shell::progress`），铺满整窗。
     fn render_progress(&self, running: &Running, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
-        let verb = if running.kind == JobKind::Compress { "compress" } else { "extract" };
-        let snap = running.job.as_ref().map(|j| j.snapshot());
-        let state = if running.error.is_some() { "failed" } else { "running" };
-        let title = tr(&format!("task.{state}.{verb}"));
-        let pct = snap.as_ref().filter(|s| s.total > 0).map(|s| s.percent().clamp(0., 100.));
-        let percent_text = if running.error.is_some() {
-            "!".to_string()
-        } else {
-            pct.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into())
-        };
-        let cancelling = running.job.as_ref().is_some_and(|j| j.is_cancelling());
-
-        let detail = if let Some(err) = &running.error {
-            div().text_xs().text_color(danger).child(err.clone())
-        } else if let Some(s) = snap.as_ref().filter(|s| s.current > 0 || s.total > 0) {
-            let sizes = if s.total > 0 {
-                format!("{} / {}", human_size(s.current), human_size(s.total))
-            } else {
-                human_size(s.current)
-            };
-            h_flex()
-                .gap_2()
-                .min_w_0()
-                .text_xs()
-                .text_color(muted)
-                .child(div().flex_none().child(sizes))
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(s.file.clone()))
-        } else {
-            div().text_xs().text_color(muted).child(tr("common.preparing"))
-        };
-
-        let button = if running.error.is_some() {
+        let compress = running.kind == JobKind::Compress;
+        let failed = running.error.is_some();
+        let button = if failed {
             Button::new("ask-close")
-                .small()
+                .control_small()
                 .label(tr("common.close"))
                 .on_click(cx.listener(|this, _, window, cx| this.advance(window, cx)))
         } else {
             Button::new("ask-cancel")
-                .small()
+                .control_small()
                 .label(tr("common.cancel"))
-                .disabled(cancelling || running.job.is_none())
+                .disabled(running.job.as_ref().is_none_or(|j| j.is_cancelling()))
                 .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx)))
         };
-
-        v_flex()
-            .size_full()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(ui::icon_badge(
-                        if running.kind == JobKind::Compress { IconName::Folder } else { IconName::FolderOpen },
-                        px(38.),
-                        cx,
-                    ))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(crate::theme::palette(cx).accent_text)
-                                    .child(tr("task.execute")),
-                            )
-                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title)),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if running.error.is_some() { danger } else { crate::theme::palette(cx).accent_text })
-                            .child(percent_text),
-                    ),
-            )
-            // 与主窗口、小窗同一种渐变进度条；总量未知时为来回滑动的不定进度。
-            .child(crate::shell::progress::progress_bar("ask-progress", if running.error.is_some() { Some(1.0) } else { pct.map(|v| v / 100.) }, cx))
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_end()
-                    .child(div().flex_1().min_w_0().child(detail))
-                    .child(button),
-            )
+        let verb = if compress { "compress" } else { "extract" };
+        let state = if failed { "failed" } else { "running" };
+        let mut card = TaskCard {
+            id: "ask-progress".into(),
+            icon: if compress { UiIcon::Archive } else { UiIcon::Extract },
+            tone: if failed { Tone::Error } else { Tone::Running },
+            eyebrow: tr("task.execute"),
+            title: tr(&format!("task.{state}.{verb}")),
+            fraction: None,
+            detail: running.error.clone().unwrap_or_else(|| tr("common.preparing")),
+            file: String::new(),
+            // 盖在拖动区上面，遮住它才点得到。
+            button: Some(div().flex_none().occlude().child(button).into_any_element()),
+        };
+        if let Some(job) = running.job.as_ref().filter(|_| !failed) {
+            card = card.with_snapshot(&job.snapshot());
+        }
+        render_task_card(card, cx).size_full().justify_center().rounded(px(0.)).border_0().shadow(Vec::new())
     }
 }
 
 impl Render for AskWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let p = crate::theme::palette(cx);
         // 同 Tauri 版 Windows 的 ask 窗口：卡片铺满整窗，底色 bg-elev，不再套一层边框。
         let root = div()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .bg(crate::theme::palette(cx).bg_elev)
-            .text_color(theme.foreground)
-            .px(px(20.))
-            .py(px(18.));
+            .bg(p.bg_elev)
+            .text_color(p.text);
         match &self.stage {
             Stage::Empty => root,
             Stage::Extract(form) => root.child(form.clone()),
             Stage::Create(form) => root.child(form.clone()),
             Stage::Running(running) => {
                 let content = self.render_progress(running, cx);
-                root.child(content)
+                // 没有系统标题栏，整张进度卡片都能拖动窗口。
+                root.child(div().size_full().drags_window().child(content))
             }
         }
     }
@@ -476,14 +424,27 @@ pub fn open_ask_window(task: AskTask, cx: &mut App) {
     let bounds = Bounds::centered(None, window_size, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Origami".into()), ..Default::default() }),
+        // Windows 和 macOS 上不要系统标题栏，由表单的标题带兼任（同 Tauri 版 ask 窗口）；
+        // Linux 保留系统标题栏。
+        titlebar: Some(TitlebarOptions {
+            title: Some("Origami".into()),
+            appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),
+            ..Default::default()
+        }),
+        app_owns_titlebar_drag: true,
         is_resizable: true,
         is_minimizable: true,
         window_min_size: Some(size(px(320.), px(150.))),
         app_id: Some("dev.vela.origami".into()),
         ..Default::default()
     };
-    crate::open_tracked_window(options, cx, move |window, cx| cx.new(|cx| AskWindow::new(task, window, cx)));
+    crate::open_tracked_window(options, cx, move |window, cx| {
+        // macOS：红绿灯不能压在标题带上（其他平台为空操作）。
+        crate::platform::hide_native_titlebar(window);
+        // 铺满整窗的卡片：描边染成卡片色并保持圆角（同迷你窗）。
+        crate::platform::material::set_border_color(crate::theme::palette(cx).bg_elev, window);
+        cx.new(|cx| AskWindow::new(task, window, cx))
+    });
 }
 
 #[cfg(test)]

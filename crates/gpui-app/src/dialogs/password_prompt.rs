@@ -8,11 +8,12 @@ use super::extract::ui;
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{v_flex, Disableable, IconName, WindowExt};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{v_flex, Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use crate::style::BrandButton;
+use crate::dialogs::modal::Modal;
+use crate::style::{BrandButton, ControlShape};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -54,14 +55,12 @@ impl PasswordPrompt {
 }
 
 impl Render for PasswordPrompt {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.input.read(cx).value().is_empty();
-        v_flex()
-            .gap_3()
-            .child(ui::header(IconName::EyeOff, None, tr("passwords.prompt.title"), None, cx))
+        let body = v_flex()
             .child(ui::hint(tr("passwords.prompt.hint"), cx))
             .when(self.wrong, |d| d.child(ui::note(tr("gpui.passwords.prompt.wrong"), true, cx)))
-            .child(Input::new(&self.input).mask_toggle())
+            .child(ui::input(&self.input, cx).mask_toggle())
             .child(
                 Checkbox::new("pw-save")
                     .checked(self.save)
@@ -70,23 +69,24 @@ impl Render for PasswordPrompt {
                         this.save = *checked;
                         cx.notify();
                     })),
-            )
-            .child(
-                ui::footer(cx)
-                    .child(
-                        Button::new("pw-cancel")
-                            .label(tr("common.cancel"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Cancel))),
-                    )
-                    .child(
-                        Button::new("pw-ok")
-                            .primary()
-                            .label(tr("passwords.prompt.confirm"))
-                            .disabled(empty)
-                            .brand_compact(!empty, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-                    ),
-            )
+            );
+        let footer = vec![
+            Button::new("pw-cancel")
+                .control()
+                .label(tr("common.cancel"))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Cancel)))
+                .into_any_element(),
+            Button::new("pw-ok")
+                .primary()
+                .control()
+                .label(tr("passwords.prompt.confirm"))
+                .disabled(empty)
+                .brand(!empty, cx)
+                .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                .into_any_element(),
+        ];
+        Modal::new(tr("passwords.prompt.title"), cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PromptEvent::Cancel)))
+            .render(body, footer, window, cx)
     }
 }
 
@@ -133,7 +133,7 @@ pub fn open_with(
         let on_result = on_result.clone();
         let done = done.clone();
         crate::style::dialog_frame(dialog, cx)
-            .w(px(420.))
+            .w(px(480.))
             .overlay_closable(false)
             .on_cancel(move |_, window, cx| {
                 if !done.replace(true) {

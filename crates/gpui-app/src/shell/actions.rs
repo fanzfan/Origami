@@ -6,6 +6,12 @@ use crate::settings::{clamp_scale, AppSettings, SCALE_STEP};
 use gpui_kit::*;
 
 gpui_kit::actions!(origami, [OpenSettings, ZoomIn, ZoomOut, ZoomReset]);
+// 菜单栏动作，只在 macOS 上有（见 `menu.rs`）。
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(
+    origami,
+    [About, Hide, HideOthers, ShowAll, Quit, CloseWindow, Minimize, Zoom, ToggleFullScreen]
+);
 
 pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -17,6 +23,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-_", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([

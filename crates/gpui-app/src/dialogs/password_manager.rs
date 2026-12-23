@@ -17,10 +17,12 @@ use crate::platform::run_bg;
 use crate::toast;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::dialogs::extract::ui;
+use crate::dialogs::modal::Modal;
 use crate::style::{BrandButton, ControlShape};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,7 +30,7 @@ use std::path::PathBuf;
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| PasswordManager::new(window, cx));
     view.update(cx, |v, cx| v.authenticate(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).title(tr("passwords.title")).w(px(720.)).child(view.clone()));
+    window.open_dialog(cx, move |dialog, _, cx| crate::style::dialog_frame(dialog, cx).w(px(720.)).child(view.clone()));
 }
 
 /// 明文 / 掩码用的等宽字体（同 Tauri 版 `<code>`）。
@@ -51,24 +53,6 @@ enum Phase {
 struct DragPw {
     id: String,
     text: SharedString,
-}
-
-/// 拖动时跟随光标的小标签。
-struct DragGhost(SharedString);
-
-impl Render for DragGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px_2()
-            .py_1()
-            .rounded(theme.radius)
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.primary)
-            .text_sm()
-            .child(self.0.clone())
-    }
 }
 
 pub struct PasswordManager {
@@ -344,7 +328,7 @@ impl PasswordManager {
 
     // ---------------- 渲染 ----------------
 
-    fn render_gate(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_gate(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let denied = self.phase == Phase::Denied;
         let (title, hint) = if denied {
@@ -352,8 +336,7 @@ impl PasswordManager {
         } else {
             (tr("passwords.auth.checking"), tr("passwords.auth.checkingHint"))
         };
-        v_flex()
-            .gap_4()
+        let body = v_flex()
             .child(
                 v_flex()
                     .items_center()
@@ -366,23 +349,28 @@ impl PasswordManager {
                     )
                     .child(div().text_sm().text_center().child(title))
                     .child(div().text_xs().text_center().text_color(theme.muted_foreground).child(hint)),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("pw-close").label(tr("common.close")).on_click(|_, window, cx| window.close_dialog(cx)))
-                    .when(denied, |d| {
-                        d.child(
-                            Button::new("pw-retry")
-                                .primary()
-                                .label(tr("passwords.auth.retry"))
-                                .brand_compact(true, cx)
-                                .on_click(cx.listener(|this, _, window, cx| this.authenticate(window, cx))),
-                        )
-                    }),
-            )
-            .into_any_element()
+            );
+        let mut footer = vec![Button::new("pw-close")
+            .control()
+            .label(tr("common.close"))
+            .on_click(|_, window, cx| window.close_dialog(cx))
+            .into_any_element()];
+        if denied {
+            footer.push(
+                Button::new("pw-retry")
+                    .primary()
+                    .control()
+                    .label(tr("passwords.auth.retry"))
+                    .brand(true, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.authenticate(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        Self::modal().render(body, footer, window, cx).into_any_element()
+    }
+
+    fn modal() -> Modal {
+        Modal::new(tr("passwords.title"), |_, window, cx| window.close_dialog(cx))
     }
 
     fn render_row(&self, ix: usize, m: &PwMeta, cx: &mut Context<Self>) -> impl IntoElement {
@@ -415,7 +403,7 @@ impl PasswordManager {
                     .text_color(theme.muted_foreground)
                     .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("passwords.dragToReorder")).build(window, cx))
                     .child("⇅")
-                    .on_drag(drag, |d, _, _, cx| cx.new(|_| DragGhost(d.text.clone()))),
+                    .on_drag(drag, |d, _, _, cx| cx.new(|_| crate::style::DragGhost(d.text.clone()))),
             )
             .child(
                 div()
@@ -458,26 +446,25 @@ impl PasswordManager {
             )
             .child(
                 Button::new(("pw-del", ix))
-                    .danger()
-                    .small()
+                    .danger_text(true, cx)
+                    .control_small()
                     .label(tr("passwords.remove"))
                     .on_click(cx.listener(move |this, _, window, cx| this.remove(id_del.clone(), window, cx))),
             )
     }
 
-    fn render_ready(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ready(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let has_new = !self.new_pw.read(cx).value().is_empty();
         let rows: Vec<AnyElement> =
             self.list.iter().enumerate().map(|(i, m)| self.render_row(i, m, cx).into_any_element()).collect();
-        v_flex()
-            .gap_3()
+        let body = v_flex()
             .child(div().text_xs().text_color(muted).child(tr("passwords.hint")))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.new_pw)))
-                    .child(div().flex_1().child(Input::new(&self.new_label)))
+                    .child(div().flex_1().child(ui::input(&self.new_pw, cx)))
+                    .child(div().flex_1().child(ui::input(&self.new_label, cx)))
                     .child(
                         Button::new("pw-add")
                             .control()
@@ -497,56 +484,49 @@ impl PasswordManager {
                     )
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(muted).child(tr("passwords.io.separator")))
-                    .child(div().w(px(96.)).child(Input::new(&self.sep))),
+                    .child(div().w(px(96.)).child(ui::input(&self.sep, cx))),
             )
             .child(div().text_xs().text_color(muted).child(tr("passwords.io.hint")))
             .child(
                 v_flex()
                     .id("pw-list")
-                    .gap_1()
-                    .max_h(px(340.))
-                    .overflow_y_scroll()
+                    .gap(px(4.))
                     .when(rows.is_empty(), |d| d.child(div().py_3().text_sm().text_color(muted).child(tr("passwords.empty"))))
                     .children(rows),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        Button::new("pw-import")
-                            .control()
-                            .label(tr("passwords.io.import"))
-                            .disabled(self.io_busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.import(window, cx))),
-                    )
-                    .child(
-                        Button::new("pw-export")
-                            .control()
-                            .label(tr("passwords.io.export"))
-                            .disabled(self.io_busy || self.list.is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| this.export(window, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("pw-done")
-                            .primary()
-                            .control()
-                            .label(tr("common.done"))
-                            .brand_compact(true, cx)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-            )
-            .into_any_element()
+            );
+        let footer = vec![
+            Button::new("pw-import")
+                .control()
+                .label(tr("passwords.io.import"))
+                .disabled(self.io_busy)
+                .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
+                .into_any_element(),
+            Button::new("pw-export")
+                .control()
+                .label(tr("passwords.io.export"))
+                .disabled(self.io_busy || self.list.is_empty())
+                .on_click(cx.listener(|this, _, window, cx| this.export(window, cx)))
+                .into_any_element(),
+            // 导入 / 导出留在页脚左侧。
+            div().flex_1().into_any_element(),
+            Button::new("pw-done")
+                .primary()
+                .control()
+                .label(tr("common.done"))
+                .brand(true, cx)
+                .on_click(|_, window, cx| window.close_dialog(cx))
+                .into_any_element(),
+        ];
+        Self::modal().render(body, footer, window, cx).into_any_element()
     }
 }
 
 impl Render for PasswordManager {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.phase == Phase::Ready {
-            self.render_ready(cx)
+            self.render_ready(window, cx)
         } else {
-            self.render_gate(cx)
+            self.render_gate(window, cx)
         }
     }
 }

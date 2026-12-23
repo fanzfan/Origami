@@ -6,13 +6,14 @@
 //! “完成”约 0.8 秒后退出；出错时停在错误信息上，等用户关闭。
 
 use crate::i18n::{explain_error, tr};
+use crate::icons::UiIcon;
 use crate::jobs::{self, Job, JobError, JobKind};
 use crate::main_window::file_name;
 use crate::settings::AppSettings;
 use crate::shell::progress::{render_task_card, TaskCard, Tone};
-use gpui_kit::assets::IconName;
+use crate::style::ControlShape;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable};
 use gpui_kit::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -230,15 +231,14 @@ impl Render for MiniWindow {
             (Tone::Running, "running")
         };
         let icon = match tone {
-            Tone::Done => IconName::CircleCheck,
-            Tone::Error => IconName::TriangleAlert,
-            Tone::Running if self.verb == Verb::Extract => IconName::PackageOpen,
-            Tone::Running => IconName::Archive,
+            Tone::Done => UiIcon::Verify,
+            _ if self.verb == Verb::Extract => UiIcon::Extract,
+            _ => UiIcon::Archive,
         };
         let button = match tone {
             Tone::Error => Some(
                 Button::new("mini-close")
-                    .small()
+                    .control_small()
                     .label(tr("common.close"))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
                     .into_any_element(),
@@ -247,7 +247,7 @@ impl Render for MiniWindow {
                 let cancelling = self.job.as_ref().is_some_and(|j| j.is_cancelling());
                 Some(
                     Button::new("mini-cancel")
-                        .small()
+                        .control_small()
                         .label(tr("common.cancel"))
                         .disabled(cancelling || self.job.is_none())
                         .on_click(cx.listener(|this, _, _, cx| {

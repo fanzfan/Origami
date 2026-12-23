@@ -3,10 +3,10 @@
 //! 主窗口的模态进度层和快捷任务小窗共用这一张卡片：图标、小标题、标题、百分比、
 //! 进度条（总量未知时为来回滑动的不定进度）、已处理大小与当前文件、右下角按钮。
 
+use crate::icons::UiIcon;
 use crate::jobs::Snapshot;
 use crate::theme::palette;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Duration;
@@ -21,7 +21,7 @@ pub enum Tone {
 /// 卡片内容。
 pub struct TaskCard {
     pub id: SharedString,
-    pub icon: IconName,
+    pub icon: UiIcon,
     pub tone: Tone,
     /// 小标题（“快捷任务” / “执行任务”）
     pub eyebrow: String,
@@ -108,7 +108,7 @@ pub fn render_task_card(card: TaskCard, cx: &App) -> Div {
         .bg(icon_bg)
         .when(card.tone == Tone::Running, |d| d.bg(crate::style::tile_background(&p)).shadow(crate::style::tile_shadow(&p)))
         .text_color(tone_color)
-        .child(Icon::new(card.icon).with_size(px(20.)));
+        .child(card.icon.icon().size(px(20.)));
     let head = h_flex()
         .gap_3()
         .min_w_0()

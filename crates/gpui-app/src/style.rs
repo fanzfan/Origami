@@ -11,13 +11,14 @@
 
 use crate::theme::{palette, Palette};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::dialog::Dialog;
+use gpui_kit::component::dialog::{Dialog, DialogEntrance};
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::*;
 
 /// 按钮、输入框的圆角（`.btn` / `input` 的 10px）。
 pub const CONTROL_RADIUS: Pixels = px(10.);
-/// 工具栏按钮高度（`.btn` 的 `min-height: 34px`，略收到 32 以适配 GPUI 的行高）。
-pub const CONTROL_HEIGHT: Pixels = px(32.);
+/// 按钮高度（`.btn` 的 `min-height: 34px`）。
+pub const CONTROL_HEIGHT: Pixels = px(34.);
 
 /// 主色调的阴影色：浅色主题取 `rgba(48, 61, 98, a)` 一类的蓝灰，深色主题取纯黑。
 fn shade(p: &Palette, light_alpha: f32, dark_alpha: f32) -> Hsla {
@@ -54,12 +55,6 @@ pub fn accent_glow(p: &Palette) -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(6.), p.accent.opacity(if p.dark { 0.32 } else { 0.25 })).blur_radius(px(16.))]
 }
 
-/// 对话框内容区里的主按钮用的紧凑投影：组件库的对话框内容区会裁掉超出边界的部分，
-/// 大范围的投影会被切出一道硬边。
-pub fn accent_glow_compact(p: &Palette) -> Vec<BoxShadow> {
-    vec![BoxShadow::new(px(0.), px(2.), p.accent.opacity(if p.dark { 0.32 } else { 0.24 })).blur_radius(px(6.))]
-}
-
 /// 小图标底块的投影：`0 5px 14px color-mix(accent 10%)`。
 pub fn tile_shadow(p: &Palette) -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(5.), p.accent.opacity(0.10)).blur_radius(px(14.))]
@@ -90,10 +85,21 @@ pub fn tinted_border(p: &Palette, accent: f32) -> Hsla {
     p.border.blend(p.accent.opacity(accent))
 }
 
-/// 按钮的统一外形：Tauri 的 10px 圆角与 32px 高度。
+/// 按钮的统一外形（`.btn` / `.btn.sm` / `.btn.danger`）。
 pub trait ControlShape: Styled + Sized {
+    /// `.btn`：34px 高、10px 圆角、13px 字。
     fn control(self) -> Self {
         self.h(CONTROL_HEIGHT).px(px(12.)).rounded(CONTROL_RADIUS)
+    }
+
+    /// `.btn.sm`：30px 高、8px 圆角。
+    fn control_small(self) -> Self {
+        self.h(px(30.)).px(px(8.)).rounded(px(8.))
+    }
+
+    /// `.btn.danger`：普通按钮的底和描边，文字用危险色；禁用时同样是淡红而不是灰。
+    fn danger_text(self, enabled: bool, cx: &App) -> Self {
+        self.text_color(palette(cx).danger.opacity(if enabled { 1. } else { 0.5 }))
     }
 }
 impl ControlShape for Button {}
@@ -111,22 +117,20 @@ pub trait BrandButton: Styled + Sized {
         let p = palette(cx);
         self.bg(primary_background(&p)).shadow(accent_glow(&p)).font_weight(FontWeight::SEMIBOLD)
     }
-
-    /// 同 [`BrandButton::brand`]，投影换成紧凑版，用在对话框内容区里（见 [`accent_glow_compact`]）。
-    fn brand_compact(self, enabled: bool, cx: &App) -> Self {
-        if !enabled {
-            return self;
-        }
-        let p = palette(cx);
-        self.bg(primary_background(&p)).shadow(accent_glow_compact(&p)).font_weight(FontWeight::SEMIBOLD)
-    }
 }
 impl BrandButton for Button {}
 
-/// 对话框外框（`.modal`）：16px 圆角、带强调色调的描边、`--shadow` 投影。
+/// 对话框外框（`.modal`）：垂直居中、16px 圆角、带强调色调的描边、`--shadow` 投影。
+///
+/// 不留内边距，也不用组件库自带的标题和关闭按钮：标题带、正文、页脚都由
+/// `dialogs::modal::Modal` 画，三段各有自己的底色和分隔线。
 pub fn dialog_frame(dialog: Dialog, cx: &App) -> Dialog {
     let p = palette(cx);
     dialog
+        .centered()
+        .entrance(DialogEntrance::Fade)
+        .close_button(false)
+        .p_0()
         .rounded(px(16.))
         .border_color(tinted_border(&p, 0.26))
         .bg(p.bg_elev)
@@ -150,5 +154,51 @@ pub fn corner_glow(p: &Palette) -> impl IntoElement {
             .spread_radius(px(40.))])
 }
 
-/// 主窗口标题栏高度。Tauri 版是 48px；GPUI 的窗口控制按钮宽度固定 34px，取 44px 比例更协调。
-pub const TITLE_BAR_HEIGHT: Pixels = px(44.);
+/// 主窗口标题栏高度（`--titlebar-h`）。
+pub const TITLE_BAR_HEIGHT: Pixels = px(48.);
+
+/// 拖动时跟随指针的小标签。
+pub struct DragGhost(pub SharedString);
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.primary)
+            .text_sm()
+            .child(self.0.clone())
+    }
+}
+
+/// 列表行的文件图标：有系统图标就用（macOS），否则用 `fallback` 的单色线性图标。
+pub fn file_icon(name: &str, is_dir: bool, fallback: Icon, cx: &App) -> AnyElement {
+    match crate::platform::file_icon::system_icon(name, is_dir, cx) {
+        Some(image) => img(image).size(px(18.)).flex_none().object_fit(ObjectFit::Contain).into_any_element(),
+        None => fallback.size(px(18.)).flex_none().into_any_element(),
+    }
+}
+
+/// 没有系统标题栏的窗口（`ask`）：让这个元素能拖动窗口。Windows 交给系统的标题栏命中测试，
+/// macOS 在按下时发起窗口拖动（按到按钮时不会触发，按钮已拦下默认行为）。
+pub trait DragsWindow: InteractiveElement {
+    fn drags_window(self) -> Self {
+        if cfg!(target_os = "windows") {
+            self.window_control_area(WindowControlArea::Drag)
+        } else if cfg!(target_os = "macos") {
+            self.on_mouse_down(MouseButton::Left, |_, window, _| {
+                if !window.default_prevented() {
+                    window.start_window_move();
+                }
+            })
+        } else {
+            self
+        }
+    }
+}
+
+impl<E: InteractiveElement> DragsWindow for E {}
