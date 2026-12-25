@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Origami is a cross-platform (macOS / Windows) archive manager: Tauri 2 + Rust backend in `src-tauri/`, React 18 + TypeScript + Vite frontend in `src/`. The archive engine is a separate, Tauri-free crate in `crates/core/` (`origami-core`), a member of the Cargo workspace rooted at `src-tauri/Cargo.toml`.
+Origami is a cross-platform (macOS / Windows) archive manager with two front ends. The GPUI one (`crates/gpui-app/`, its own Cargo workspace; see its `README.md`) is what Releases ship since 0.3.0. The Tauri one is no longer published but must keep building: Tauri 2 + Rust backend in `src-tauri/`, React 18 + TypeScript + Vite frontend in `src/`. The architecture section below describes the Tauri version and the shared engine. The archive engine is a separate, Tauri-free crate in `crates/core/` (`origami-core`), a member of the Cargo workspace rooted at `src-tauri/Cargo.toml`.
 
 The rules shared by every coding agent (verification, cross-platform checklists, i18n, code conventions) live in `AGENTS.md` and are imported below. Add rules that apply to all agents there, not here; this file only adds commands and the architecture that takes several files to piece together.
 
@@ -37,7 +37,8 @@ Packaging and platform extras:
 - `npm run build:mac`: `.app` plus the embedded FinderSync extension (`finder-extension/build.sh`). Run `scripts/setup_local_signing.sh` once first; macOS won't load an ad-hoc-signed Finder extension, and the `.dmg` from `tauri build` doesn't contain it.
 - `pwsh -File build_windows_msix.ps1 [-SkipAppBuild] [-Register]`: Origami.exe + NSIS + the Win11 context-menu DLL + a self-signed sparse MSIX. `-Register` needs Developer Mode and admin.
 - `cd src-tauri && cargo run --example install_services [-- uninstall]`: install or remove the Finder Quick Actions by hand (macOS).
-- Release: pushing a `v*` tag runs `.github/workflows/release.yml` (macOS universal dmg + Windows NSIS into a draft Release). The tag must match `version` in `tauri.conf.json`; the versions in `package.json` and `Cargo.toml` are not used. A manual `workflow_dispatch` only builds and uploads the bundles as artifacts.
+- GPUI packaging: `crates/gpui-app/macos/bundle.sh [--universal] [--dmg] [--finder]` and `pwsh -File crates/gpui-app/windows/installer.ps1` (needs NSIS 3); both write to `crates/gpui-app/target/release/bundle/`.
+- Release: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds and checks the **GPUI** macOS universal dmg and Windows NSIS installer, then creates a draft Release. The tag must match `version` in `tauri.conf.json`; the versions in `package.json` and `Cargo.toml` are not used. A manual `workflow_dispatch`, or a PR that touches the packaging files, only builds and uploads the installers as artifacts.
 
 A binary built with plain `cargo build`/`cargo run` (not through the tauri CLI) loads its frontend from the Vite dev server at `localhost:1420`. If that server isn't running, no window runs any JS, which looks like a WebView bug. Start `npm run dev` first or use `npm run tauri dev`.
 

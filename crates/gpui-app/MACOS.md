@@ -20,6 +20,7 @@ Tauri 版和 `cargo run` 的进程，再把 `/Applications/Origami.app` 换成�
 
 其他：
 
+- [ ] Intel 真机上运行（Intel 部分只在 Apple Silicon 的 Rosetta 下跑通过快捷压缩）
 - [ ] 把多个文件拖到 Dock 图标：弹出新建压缩包
 - [ ] ⌥⌘H、⌃⌘F；任务进行中按 ⌘Q 能退出
 - [ ] 大文件来不及解压时提示“请再拖一次”（400 MB 的存储型 ZIP 第一次就拖成功，没触发）
@@ -27,7 +28,8 @@ Tauri 版和 `cargo run` 的进程，再把 `/Applications/Origami.app` 换成�
 
 ## 还没做
 
-- 正式发布用的签名、公证、dmg、通用二进制，以及 macOS 的 CI。
+- Developer ID 签名和公证。没有它，用户首次打开要手动放行，发布的 dmg 也不能带 FinderSync 扩展。
+- PR 上的 macOS 常规检查（目前只有发布流程会在 macOS 上编译和测试）。
 - 拖出和“用默认程序打开”解压的缓存（`~/Library/Caches/dev.vela.origami/{drag,open}`）不会自动清理，
   Tauri 版也是如此。
 - `.lproj` 资源：访达和“关于”面板里的应用名固定为 Origami。

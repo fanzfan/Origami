@@ -1,6 +1,20 @@
 # Origami
 
-Origami is a cross-platform archive manager built with **Tauri 2 + Rust + React/TypeScript**, aiming for a lightweight daily-use experience close to Bandizip / 7-Zip.
+Origami is a cross-platform (macOS / Windows) archive manager written in Rust, aiming for a lightweight daily-use experience close to Bandizip / 7-Zip.
+
+There are two front ends on top of one archive engine:
+
+- **GPUI** ([`crates/gpui-app`](crates/gpui-app/README.md)): native UI without a WebView. This is the version published in Releases, starting with 0.3.0.
+- **Tauri 2 + React/TypeScript** (`src/`, `src-tauri/`): the original version, up to 0.2.0. It still builds from source but is no longer published.
+
+Both use the same bundle id, install location, and password store, so the GPUI version installs as an upgrade of the Tauri one.
+
+## Install
+
+Download the installer from [Releases](https://github.com/fanzfan/Origami/releases). The builds aren't signed with a commercial certificate, so the system blocks the first launch:
+
+- **macOS** (12 or later, Apple Silicon and Intel): open the `.dmg` and drag Origami to Applications. After the first launch is blocked, go to System Settings › Privacy & Security and click **Open Anyway**.
+- **Windows** (x64): run the `-setup.exe`. If SmartScreen appears, choose **More info › Run anyway**. It installs for the current user, without admin rights, to `%LOCALAPPDATA%\Programs\Origami`.
 
 ## Features
 
@@ -13,19 +27,37 @@ Origami is a cross-platform archive manager built with **Tauri 2 + Rust + React/
 - **Password protection**: plaintext passwords are saved to the macOS Keychain or Windows Credential Manager; the local `passwords.json` only stores an index. Viewing plaintext requires system authentication such as Touch ID or Windows Hello.
 - **System integration**: manage file associations; compress or extract directly from the Finder / Explorer right-click menu; quick tasks use a dedicated progress window.
 - **UI settings**: supports light/dark mode, themes, fonts, zoom, and window materials.
-- **Internationalization foundation**: language can follow the system, or be manually set to Simplified Chinese or English; the welcome page, app shell, task status, and settings page are wired up for i18n, with the rest of the UI being migrated to the same resource structure.
+- **Languages**: Simplified Chinese and English, following the system or set manually.
 
 ## Tech stack
 
 | Layer | Technology |
 | --- | --- |
-| Desktop framework | Tauri 2 |
-| Backend | Rust (`zip`, `sevenz-rust2`, `unrar`, `tar`, `flate2`, `bzip2`, `liblzma`, `zstd`) |
-| Frontend | React 18 + TypeScript + Vite 6 |
-| Internationalization | i18next + react-i18next |
+| Released UI | GPUI 0.3 (via gpui-kit / gpui-component) |
+| Archive engine | Rust (`zip`, `sevenz-rust2`, `unrar`, `tar`, `flate2`, `bzip2`, `liblzma`, `zstd`) |
+| Tauri version | Tauri 2, React 18 + TypeScript + Vite 6, i18next |
 | System authentication | macOS LocalAuthentication / Windows Hello |
 
 ## Development
+
+### GPUI version
+
+Requires stable Rust 1.97 or later (Xcode Command Line Tools on macOS, the MSVC toolchain on Windows). It is a separate Cargo workspace:
+
+```bash
+cd crates/gpui-app
+cargo run -- path/to/archive.zip
+cargo test
+```
+
+Build the installers with:
+
+```bash
+crates/gpui-app/macos/bundle.sh --universal --dmg          # macOS: .app and universal .dmg
+pwsh -File crates/gpui-app/windows/installer.ps1           # Windows: NSIS installer
+```
+
+### Tauri version
 
 Requires Node.js, the Rust toolchain, and the Tauri 2 system dependencies for your current platform.
 
@@ -35,19 +67,34 @@ npm run tauri dev
 npm run tauri build
 ```
 
+### Checks
+
 Before committing changes, run at least:
 
 ```bash
 npx tsc --noEmit
-cd src-tauri && cargo check
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path crates/gpui-app/Cargo.toml     # when the GPUI version or the engine changes
 ```
 
 The current platform can't cover the `#[cfg(...)]` branches of the other platform; for changes touching system integration, you also need to do runtime verification on the target system. Windows requires the MSVC Rust toolchain, the WebView2 Runtime, and Visual Studio Build Tools with the C++ workload.
 
+### Releasing
+
+1. Set `version` in `src-tauri/tauri.conf.json`. Both versions and all installers read it from there.
+2. Push a matching `v*` tag. [`release.yml`](.github/workflows/release.yml) builds and checks the macOS `.dmg` and the Windows installer, then creates a **draft** Release with both.
+3. Review the draft and publish it.
+
+Running the workflow by hand only builds the installers and uploads them as artifacts.
+
 ## Project structure
 
 ```text
-src/
+crates/core/              Archive engine (no UI): detection, listing, extraction, creation, editing, preview
+crates/gpui-app/          GPUI version (released); macos/ and windows/ hold the packaging scripts
+crates/unrar-patched/     `unrar` with an out-of-bounds read fix
+
+src/                      Tauri version, front end
   App.tsx                 Main window, archive tasks, and global interactions
   main.tsx                Entry points for main window / quick progress window / interactive task window
   i18n/                   Language resolution and translation resources
@@ -61,9 +108,7 @@ src/
   api.ts                  Tauri command wrappers
   settings.ts             Persisted settings
 
-crates/core/              Archive engine (no Tauri): detection, listing, extraction, creation, editing, preview
-
-src-tauri/src/
+src-tauri/src/            Tauri version, back end; the GPUI version reuses the platform modules below
   cli.rs                  Command-line and deep-link action parsing
   services.rs             macOS Finder Quick Action
   winmenu.rs              Windows classic right-click menu
@@ -77,6 +122,8 @@ finder-extension/         macOS Finder extension code
 ```
 
 ## Internationalization development
+
+The GPUI version keeps its strings in `crates/gpui-app/locales/`. The rules below are for the Tauri version.
 
 - Translation resources live in `src/i18n/locales/`, grouped by feature with stable semantic keys — don't use the Chinese source text as the key.
 - When adding new user-facing text, update both `zh-CN.ts` and `en-US.ts` together; brand names, file paths, format names, and raw backend error text don't need translation.

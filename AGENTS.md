@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-本指南适用于仓库内所有编码代理。Origami 是基于 Tauri 2、Rust、React 18、TypeScript 和 Vite 的跨平台压缩文件管理器。共享规则维护在本文件；`CLAUDE.md` 通过引用本文件补充架构说明。
+本指南适用于仓库内所有编码代理。Origami 是用 Rust 编写的跨平台压缩文件管理器，同一引擎上有两套界面：GPUI 版（`crates/gpui-app/`，从 0.3.0 起发布的版本）和 Tauri 2 + React 18 + TypeScript + Vite 版（`src/`、`src-tauri/`，不再发布，仍需能构建）。共享规则维护在本文件；`CLAUDE.md` 通过引用本文件补充架构说明。
 
 ## 目录与职责
 
@@ -9,7 +9,7 @@
 - `src/i18n/`：语言解析与中英文资源；`src/styles.css`：共用样式及平台、窗口差异。
 - `src-tauri/src/lib.rs`：命令注册、平台分派、任务与窗口生命周期，以及引擎的进度、取消和错误适配。
 - `crates/core/`（`origami-core`）：归档引擎，格式检测、列表、解压、创建、编辑、预览及分卷处理；不依赖 Tauri，在应用里以 `archive` 名称引用。它是 `src-tauri/Cargo.toml` 工作区的成员，`crates/core/tests/` 存放引擎集成测试。
-- `crates/gpui-app/`（`origami-gpui`）：GPUI 原生界面的初版，独立 Cargo 工作区，直接调用 `origami-core`；说明见其 `README.md`，Windows 构建由 `.github/workflows/gpui-windows.yml` 产出。
+- `crates/gpui-app/`（`origami-gpui`）：GPUI 原生界面，Release 发布的版本；独立 Cargo 工作区，直接调用 `origami-core`，并用 `#[path]` 复用 `src-tauri/src/` 的部分平台模块。说明见其 `README.md`，打包脚本在 `macos/` 和 `windows/`，PR 的 Windows 检查在 `.github/workflows/gpui-windows.yml`。
 - `crates/unrar-patched/`：`unrar` 0.5.8 加一处越界读修复，两个工作区都用 `[patch.crates-io]` 引用；原因和移除条件见其 `README.md`。
 - `src-tauri/src/` 下的平台模块负责文件关联、系统菜单、认证、凭据及窗口效果；`src-tauri/tests/` 存放应用层集成测试。
 - `src-tauri/tauri.conf.json`：应用、窗口与打包配置；`src-tauri/capabilities/default.json`：窗口和插件权限。
@@ -41,6 +41,13 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 cargo test --manifest-path src-tauri/Cargo.toml --test engine
 cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+修改 `crates/gpui-app/`、`crates/core/` 或 GPUI 版复用的平台模块时，还要验证 GPUI 版（需要 1.97 以上的稳定版 Rust）：
+
+```sh
+cd crates/gpui-app
+cargo test --locked
 ```
 
 - `engine` 覆盖创建、列表、解压、编辑及加密等归档往返行为。修改 `CreateOptions`、`ExtractOptions`、`ListOptions` 或归档函数签名时，同步更新测试辅助函数；`cargo check` 不编译测试。
@@ -83,6 +90,12 @@ cargo test --manifest-path src-tauri/Cargo.toml
   - `sysauth.rs` / `passwords.rs`：验证系统认证、Keychain 读写、旧数据迁移和删除。
   - 验证 `Cmd + ,` 与 `Cmd + +/-/0`。
   - 包含 FinderSync 扩展的构建使用 `npm run build:mac`；先按 `scripts/setup_local_signing.sh` 配置本地签名，普通 `tauri build` 的 DMG 不包含该扩展。
+
+## 发布
+
+- 版本号只维护 `src-tauri/tauri.conf.json` 的 `version`，两套界面和所有安装包都从这里读取。推送同版本的 `v*` 标签后，`.github/workflows/release.yml` 构建 GPUI 版的 macOS 通用 dmg 和 Windows NSIS 安装包，生成草稿 Release。
+- 修改 `crates/gpui-app/macos/`、`crates/gpui-app/windows/` 或该工作流时，PR 会自动完整构建并验证安装包。
+- Windows 安装包沿用 Tauri 版的安装目录、卸载项和 `Origami.exe` 文件名；改动 `winassoc.rs` 的 ProgID 或 `winmenu.rs` 的键名时，同步 `crates/gpui-app/windows/installer.nsi` 的登记和清理。
 
 ## 国际化与代码约定
 
