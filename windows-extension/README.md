@@ -56,8 +56,9 @@ Uninstall: `Get-AppxPackage *Origami.ShellExtension* | Remove-AppxPackage`
   fine): the package-identity COM surrogate can't see those paths, activation fails with
   `0x80070003`, and the menu silently doesn't appear. `build.ps1` refuses such an `-AppDir`.
   Tauri's own per-user default is `%LOCALAPPDATA%\Origami`, so `src-tauri/windows/installer-hooks.nsh`
-  redirects the NSIS installer to `%LOCALAPPDATA%\Programs\Origami` and silently uninstalls an
-  older install found at the old location.
+  redirects the Tauri NSIS installer to `%LOCALAPPDATA%\Programs\Origami` and silently uninstalls an
+  older install found at the old location. The released GPUI installer
+  (`crates/gpui-app/windows/installer.nsi`) uses the same directory.
 - Registration installs a signed `.msix` containing only the manifest and Assets; the DLL stays
   in `-AppDir` next to `Origami.exe`, which it launches. Loose
   `Add-AppxPackage -Register <manifest> -ExternalLocation` fails with `0x80073CF0`.

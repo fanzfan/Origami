@@ -1,7 +1,7 @@
 # origami-gpui：GPUI 原生界面
 
 用 [GPUI](https://github.com/zed-industries/gpui)（GPUI 0.3，经由 gpui-kit 1.1 / gpui-component）重写的 Origami 界面，
-直接调用 `crates/core`（origami-core）引擎，不依赖 Tauri 和 WebView。
+直接调用 `crates/core`（origami-core）引擎，不依赖 Tauri 和 WebView。从 0.3.0 起，Release 发布的就是这个版本。
 
 这是独立的 Cargo 工作区（自带 `Cargo.lock` 和 `target/`），与 `src-tauri/` 的 Tauri 应用互不影响。
 
@@ -18,8 +18,8 @@ cargo run -- --compress=ask dir             # 带设置的独立压缩窗口（�
 cargo test
 ```
 
-Linux 上还需要 `libxkbcommon-dev`、`libxkbcommon-x11-dev`。Windows 的 release 构建由
-`.github/workflows/gpui-windows.yml` 产出（含冒烟测试和主窗口截图），在 Actions 的构建产物里下载。
+Linux 上还需要 `libxkbcommon-dev`、`libxkbcommon-x11-dev`。改到 `crates/` 的 PR 会由
+`.github/workflows/gpui-windows.yml` 在 Windows 上编译、测试并截图，exe 可在 Actions 的构建产物里下载。
 
 macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩展，需先运行
 `scripts/setup_local_signing.sh`）。已在 Apple Silicon 真机上验证：冷启动与复用窗口、深链与快捷小窗、`ask` 窗口、
@@ -27,6 +27,21 @@ macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩
 没验证的（钥匙串、Touch ID、文件关联、右键菜单安装等）见 [`MACOS.md`](MACOS.md)。
 
 界面语言跟随系统，`ORIGAMI_LANG=zh-CN|en-US` 可覆盖。
+
+## 打包与发布
+
+| 平台 | 命令 | 产物（`target/release/bundle/`） |
+| --- | --- | --- |
+| macOS | `macos/bundle.sh --universal --dmg` | `Origami_<版本>_universal.dmg` |
+| Windows | `pwsh -File windows/installer.ps1`（需要 NSIS 3） | `Origami_<版本>_x64-setup.exe` |
+
+- 版本号取自 `src-tauri/tauri.conf.json`，`Cargo.toml` 里的不用。
+- 推送与版本号一致的 `v*` 标签后，`.github/workflows/release.yml` 构建并验证两个安装包，生成草稿 Release；
+  手动触发或 PR 改到打包文件时只构建和验证。
+- 没有商业代码签名：macOS 是 ad-hoc 签名、未公证，首次打开要在“隐私与安全性”里放行；Windows 会有 SmartScreen 提示。
+- macOS 安装包不含 FinderSync 扩展（系统不加载 ad-hoc 签名的扩展），访达菜单用应用内的「右键菜单集成」。
+- Windows 安装包按用户安装，目录和卸载项与 Tauri 版相同，可以直接覆盖升级，旧的 Tauri 版会先被静默卸载。
+  它只把 Origami 登记到“打开方式”，不改默认程序；卸载时清理文件关联和经典右键菜单，保留设置和密码。
 
 ## 功能
 
@@ -67,4 +82,4 @@ GPUI 没有径向渐变和元素级的背景模糊，对话框标题带的光晕
 - Linux 未经真机验证；macOS 还有一部分没验证，见 `MACOS.md`。
 - macOS 上拖动窗口由应用自己实现（系统接口在 macOS 27.3 上不起作用，见 `src/platform/window_drag.rs`），
   把窗口拖到屏幕边缘不会触发系统平铺。
-- 没有正式的安装包配置（macOS 只有本机用的打包脚本）。
+- 安装 Windows 版时不会自动成为压缩文件的默认程序，在应用内的「文件关联」里设置。
