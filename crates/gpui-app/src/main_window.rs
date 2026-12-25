@@ -13,7 +13,7 @@ use crate::settings::AppSettings;
 use crate::shell::actions::OpenSettings;
 use crate::shell::assets::LOGO;
 use crate::shell::progress::{render_task_card, TaskCard, Tone};
-use crate::style::ControlShape;
+use crate::style::{ControlShape, DragsWindow};
 use crate::theme::palette;
 use crate::toast;
 use crate::views::browser::ArchiveBrowser;
@@ -829,7 +829,7 @@ impl OrigamiWindow {
         let p = palette(cx);
         // 标题栏本身透明：底色由根节点画（含右上角光晕），有材质时同样透出材质。
         let _ = alpha;
-        TitleBar::new()
+        let bar = TitleBar::new()
             .h(crate::style::TITLE_BAR_HEIGHT)
             .bg(p.bg.opacity(0.0))
             // Tauri 版标题栏没有底边线。
@@ -853,7 +853,9 @@ impl OrigamiWindow {
                             .child(title),
                     )
                     .child(self.render_title_actions(cx)),
-            )
+            );
+        // macOS 上组件库自带的拖动不起作用，见 `platform::window_drag`；其他平台仍由 TitleBar 处理。
+        div().flex_none().when(cfg!(target_os = "macos"), |d| d.drags_window()).child(bar)
     }
 
     /// 标题栏右侧的按钮组。

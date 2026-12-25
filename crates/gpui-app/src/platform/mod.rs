@@ -9,7 +9,8 @@
 //! - [`file_icon`]：列表里的系统文件图标（仅 macOS）；
 //! - [`assoc`]：`supported` / `list` / `set`；
 //! - [`material`]：`apply` / `root_background_alpha`；
-//! - [`passwords`]：密码库（索引与 Tauri 版共用）。
+//! - [`passwords`]：密码库（索引与 Tauri 版共用）；
+//! - [`window_drag`]：按住内容拖动窗口。
 //!
 //! `#[path]` 以本文件所在目录（`crates/gpui-app/src/platform/`）为基准。
 pub mod assoc;
@@ -18,6 +19,7 @@ pub mod file_icon;
 pub mod material;
 pub mod passwords;
 pub mod shell_menu;
+pub mod window_drag;
 
 // ---- 直接复用 Tauri 版的平台源码 ----
 

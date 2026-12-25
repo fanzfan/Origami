@@ -184,7 +184,7 @@ pub fn file_icon(name: &str, is_dir: bool, fallback: Icon, cx: &App) -> AnyEleme
 }
 
 /// 没有系统标题栏的窗口（`ask`）：让这个元素能拖动窗口。Windows 交给系统的标题栏命中测试，
-/// macOS 在按下时发起窗口拖动（按到按钮时不会触发，按钮已拦下默认行为）。
+/// macOS 从按下开始跟随鼠标（按到按钮时不会触发，按钮已拦下默认行为）。
 pub trait DragsWindow: InteractiveElement {
     fn drags_window(self) -> Self {
         if cfg!(target_os = "windows") {
@@ -192,7 +192,7 @@ pub trait DragsWindow: InteractiveElement {
         } else if cfg!(target_os = "macos") {
             self.on_mouse_down(MouseButton::Left, |_, window, _| {
                 if !window.default_prevented() {
-                    window.start_window_move();
+                    crate::platform::window_drag::start();
                 }
             })
         } else {
