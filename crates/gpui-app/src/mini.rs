@@ -297,7 +297,17 @@ impl Render for MiniWindow {
             .text_color(p.text)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| this.dragging = !window.default_prevented()),
+                cx.listener(|this, _, window, _| {
+                    let drag = !window.default_prevented();
+                    // macOS 从按下开始自己跟随鼠标；其他平台等到真正移动再交给系统。
+                    if cfg!(target_os = "macos") {
+                        if drag {
+                            crate::platform::window_drag::start();
+                        }
+                    } else {
+                        this.dragging = drag;
+                    }
+                }),
             )
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
