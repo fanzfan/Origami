@@ -24,7 +24,7 @@ jobs:
         working-directory: crates/gpui-app
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # GPUI 0.3 需要较新的稳定版 Rust（1.99 编译不过）。
       - uses: dtolnay/rust-toolchain@stable
@@ -108,7 +108,7 @@ jobs:
           界面语言跟随系统，可用环境变量 ORIGAMI_LANG=zh-CN 或 en-US 指定。
           "@ | Set-Content -Encoding utf8 dist/README.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: origami-gpui-windows-x64
           path: |
@@ -116,7 +116,7 @@ jobs:
             crates/gpui-app/dist/README.txt
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshot

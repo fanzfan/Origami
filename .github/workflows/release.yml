@@ -27,7 +27,7 @@ jobs:
   version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 校验版本号
         run: |
           conf=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/gpui-app/Cargo.toml | head -n 1)
@@ -42,7 +42,7 @@ jobs:
     needs: version
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # GPUI 0.3 需要 1.100 以上的稳定版 Rust。
       - uses: dtolnay/rust-toolchain@stable
@@ -73,7 +73,7 @@ jobs:
           case "$archs" in *arm64*) ;; *) exit 1 ;; esac
           hdiutil detach -quiet "$mnt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: origami-macos-universal
           path: crates/gpui-app/target/release/bundle/*.dmg
@@ -87,7 +87,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -113,7 +113,7 @@ jobs:
       - name: 验证安装程序
         run: ./crates/gpui-app/windows/test-installer.ps1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: origami-windows-x64
           path: crates/gpui-app/target/release/bundle/*-setup.exe
@@ -130,7 +130,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
