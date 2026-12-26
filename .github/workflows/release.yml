@@ -1,7 +1,6 @@
-# 发布安装包（GPUI 版，crates/gpui-app）。
+# 发布安装包（crates/gpui-app）。
 #   - 推送 v* 标签：两个平台都构建并验证通过后，生成带安装包的草稿 Release；
 #   - 手动触发，或 PR 改到打包文件：只构建和验证，安装包作为构建产物上传。
-# Tauri 版不再随 Release 发布，需要时在本地用 `npm run tauri build` 构建。
 name: Release
 
 on:
@@ -13,8 +12,8 @@ on:
       - ".github/workflows/release.yml"
       - "crates/gpui-app/macos/**"
       - "crates/gpui-app/windows/**"
-      - "src-tauri/tauri.conf.json"
-      - "src-tauri/Info.plist"
+      - "crates/gpui-app/icons/**"
+      - "crates/gpui-app/Cargo.toml"
   workflow_dispatch:
 
 permissions:
@@ -24,17 +23,17 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
-  # 标签与 tauri.conf.json 的版本不一致时，安装包名会和 Release 名对不上，先拦下来。
+  # 标签与 crates/gpui-app/Cargo.toml 的版本不一致时，安装包名会和 Release 名对不上，先拦下来。
   version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: 校验版本号
         run: |
-          conf=$(jq -r .version src-tauri/tauri.conf.json)
+          conf=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/gpui-app/Cargo.toml | head -n 1)
           echo "版本：$conf"
           if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$conf" ]]; then
-            echo "::error::标签 $GITHUB_REF_NAME 与 tauri.conf.json 中的 $conf 不一致"
+            echo "::error::标签 $GITHUB_REF_NAME 与 crates/gpui-app/Cargo.toml 中的 $conf 不一致"
             exit 1
           fi
 
@@ -45,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # GPUI 0.3 需要 1.97 以上的稳定版 Rust。
+      # GPUI 0.3 需要 1.100 以上的稳定版 Rust。
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin

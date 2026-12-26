@@ -2,12 +2,7 @@
 
 Origami is a cross-platform (macOS / Windows) archive manager written in Rust, aiming for a lightweight daily-use experience close to Bandizip / 7-Zip.
 
-There are two front ends on top of one archive engine:
-
-- **GPUI** ([`crates/gpui-app`](crates/gpui-app/README.md)): native UI without a WebView. This is the version published in Releases, starting with 0.3.0.
-- **Tauri 2 + React/TypeScript** (`src/`, `src-tauri/`): the original version, up to 0.2.0. It still builds from source but is no longer published.
-
-Both use the same bundle id, install location, and password store, so the GPUI version installs as an upgrade of the Tauri one.
+The UI is native, built with GPUI ([`crates/gpui-app`](crates/gpui-app/README.md)), on top of a UI-independent archive engine ([`crates/core`](crates/core)). Versions up to 0.2.0 used a Tauri front end; it has been removed, and newer versions install as an upgrade of it and keep the saved passwords.
 
 ## Install
 
@@ -33,16 +28,13 @@ Download the installer from [Releases](https://github.com/fanzfan/Origami/releas
 
 | Layer | Technology |
 | --- | --- |
-| Released UI | GPUI 0.3 (via gpui-kit / gpui-component) |
+| UI | GPUI 0.3 (via gpui-kit / gpui-component) |
 | Archive engine | Rust (`zip`, `sevenz-rust2`, `unrar`, `tar`, `flate2`, `bzip2`, `liblzma`, `zstd`) |
-| Tauri version | Tauri 2, React 18 + TypeScript + Vite 6, i18next |
 | System authentication | macOS LocalAuthentication / Windows Hello |
 
 ## Development
 
-### GPUI version
-
-Requires stable Rust 1.97 or later (Xcode Command Line Tools on macOS, the MSVC toolchain on Windows). It is a separate Cargo workspace:
+Requires stable Rust 1.100 or later (Xcode Command Line Tools on macOS, the MSVC toolchain on Windows). The Cargo workspace root is `crates/gpui-app`, and `cargo test` there also covers the engine:
 
 ```bash
 cd crates/gpui-app
@@ -57,31 +49,11 @@ crates/gpui-app/macos/bundle.sh --universal --dmg          # macOS: .app and uni
 pwsh -File crates/gpui-app/windows/installer.ps1           # Windows: NSIS installer
 ```
 
-### Tauri version
-
-Requires Node.js, the Rust toolchain, and the Tauri 2 system dependencies for your current platform.
-
-```bash
-npm install
-npm run tauri dev
-npm run tauri build
-```
-
-### Checks
-
-Before committing changes, run at least:
-
-```bash
-npx tsc --noEmit
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path crates/gpui-app/Cargo.toml     # when the GPUI version or the engine changes
-```
-
-The current platform can't cover the `#[cfg(...)]` branches of the other platform; for changes touching system integration, you also need to do runtime verification on the target system. Windows requires the MSVC Rust toolchain, the WebView2 Runtime, and Visual Studio Build Tools with the C++ workload.
+The current platform can't cover the `#[cfg(...)]` branches of the other platform; for changes touching system integration, you also need to do runtime verification on the target system. Windows requires the MSVC Rust toolchain and Visual Studio Build Tools with the C++ workload.
 
 ### Releasing
 
-1. Set `version` in `src-tauri/tauri.conf.json`. Both versions and all installers read it from there.
+1. Set `version` in `crates/gpui-app/Cargo.toml` and run `cargo check` there to update `Cargo.lock`. All installers read the version from it.
 2. Push a matching `v*` tag. [`release.yml`](.github/workflows/release.yml) builds and checks the macOS `.dmg` and the Windows installer, then creates a **draft** Release with both.
 3. Review the draft and publish it.
 
@@ -91,31 +63,14 @@ Running the workflow by hand only builds the installers and uploads them as arti
 
 ```text
 crates/core/              Archive engine (no UI): detection, listing, extraction, creation, editing, preview
-crates/gpui-app/          GPUI version (released); macos/ and windows/ hold the packaging scripts
+crates/gpui-app/          The app; root of the Cargo workspace
+  src/platform/           Password store, system authentication, file associations, right-click menus, window materials
+  src/views/              Welcome page, file system browsing, archive browsing, preview
+  src/dialogs/            Settings, compress, extract, password, and other dialogs
+  locales/                Translations
+  icons/                  App and file-type icons, and the scripts that draw them
+  macos/, windows/        Packaging scripts
 crates/unrar-patched/     `unrar` with an out-of-bounds read fix
-
-src/                      Tauri version, front end
-  App.tsx                 Main window, archive tasks, and global interactions
-  main.tsx                Entry points for main window / quick progress window / interactive task window
-  i18n/                   Language resolution and translation resources
-  components/
-    Welcome.tsx           Welcome page and recently opened
-    FileExplorer.tsx      File system browsing
-    Browser.tsx           Archive content browsing and editing
-    dialogs.tsx           Settings, compress, extract, password, and other dialogs
-    MiniProgress.tsx      Quick task progress window
-    AskDialog.tsx         Quick task window requiring user configuration
-  api.ts                  Tauri command wrappers
-  settings.ts             Persisted settings
-
-src-tauri/src/            Tauri version, back end; the GPUI version reuses the platform modules below
-  cli.rs                  Command-line and deep-link action parsing
-  services.rs             macOS Finder Quick Action
-  winmenu.rs              Windows classic right-click menu
-  macassoc.rs/winassoc.rs File associations
-  sysauth.rs              Touch ID / Windows Hello
-  passwords.rs            System credential store and local index
-  sysicon.rs              System file icons
 
 windows-extension/        Win11 new top-level menu (IExplorerCommand + sparse package)
 finder-extension/         macOS Finder extension code
@@ -123,13 +78,10 @@ finder-extension/         macOS Finder extension code
 
 ## Internationalization development
 
-The GPUI version keeps its strings in `crates/gpui-app/locales/`. The rules below are for the Tauri version.
-
-- Translation resources live in `src/i18n/locales/`, grouped by feature with stable semantic keys — don't use the Chinese source text as the key.
-- When adding new user-facing text, update both `zh-CN.ts` and `en-US.ts` together; brand names, file paths, format names, and raw backend error text don't need translation.
-- Use `useTranslation()` inside components; non-React code can import the `i18n` instance directly. Text with counts or variables should be generated via interpolation, not by concatenating sentences in JSX.
-- `settings.language` stores `system`, `zh-CN`, or `en-US`. `system` resolves the browser's preferred language, and currently unsupported languages fall back to English.
-- After completing a batch of migration, check layout, button widths, empty states, and task dialogs in both Chinese and English.
+- Translations live in `crates/gpui-app/locales/`, under stable semantic keys — don't use the Chinese source text as the key.
+- When adding new user-facing text, update both `zh-CN.json` and `en-US.json`; brand names, file paths, format names, and raw engine error text don't need translation.
+- Text with counts or variables should use interpolation (`tr_with`, `tr_count`), not concatenated sentences.
+- Check layout, button widths, and empty states in both languages.
 
 ## Platform integration
 

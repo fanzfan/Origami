@@ -1,7 +1,6 @@
 //! 界面文案。
 //!
-//! 资源与 Tauri 版共用同一套键：`locales/*.json` 由 `src/i18n/locales/*.ts` 扁平化生成
-//! （键为 `a.b.c`），改文案时两边同步。用法：
+//! 资源是 `locales/zh-CN.json` 和 `locales/en-US.json`（键为 `a.b.c`），改文案时两个文件同步。用法：
 //! - `tr("welcome.openArchive")`：普通文案；
 //! - `tr_with("app.error.open", &[("message", msg)])`：`{{message}}` 插值；
 //! - `tr_count("app.success.added", n, &[])`：复数，按 i18next 规则先找 `key_one` / `key_other`，

@@ -7,5 +7,5 @@
 `DllVolNotify` 传来的是刚好放下文件名的 `std::wstring`，于是每次续卷都会堆越界读
 （macOS / Linux 上约 8KB）：debug 构建多半直接中止，release 有段错误的可能。改为读到 NUL 为止。
 
-`src-tauri/Cargo.toml` 和 `crates/gpui-app/Cargo.toml` 用 `[patch.crates-io]` 指向这里。
-上游修复并发布后，删掉本目录和两处 `[patch]` 即可。
+`crates/gpui-app/Cargo.toml` 用 `[patch.crates-io]` 指向这里。
+上游修复并发布后，删掉本目录和那处 `[patch]` 即可。

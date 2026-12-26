@@ -1,7 +1,7 @@
 //! 进度汇报与取消：引擎与 UI 框架之间唯一的接口。
 //!
 //! 引擎只调用 [`ProgressSink::report`]，由调用方决定怎么把进度送到界面
-//! （Tauri 版发 `job-progress` 事件，测试里丢弃或记录）。取消用 [`CancelToken`]，
+//! （应用更新进度界面，测试里丢弃或记录）。取消用 [`CancelToken`]，
 //! 引擎在读写循环中检查它，命中后返回 [`crate::Error::Cancelled`]。
 
 use serde::Serialize;

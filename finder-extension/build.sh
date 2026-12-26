@@ -7,9 +7,7 @@
 # 流程：swiftc 编译 -> 组装 .appex 包 -> 签名扩展 -> 重新签名整个 .app（连带封装 PlugIns）。
 # 扩展通过 origami:// 深链回主应用，与 Services / Windows 右键流程共用后端。
 #
-# 注意：tauri-bundler 不支持 app 扩展，故此步骤在 `tauri build` 之后单独执行
-#       （见 package.json 的 `build:mac`）。tauri 同时产出的 .dmg 不含扩展，
-#       本机验证请直接安装嵌好扩展的 .app。
+# 一般不用直接运行：`crates/gpui-app/macos/bundle.sh --finder` 打包时会调用它。
 set -eu
 
 APP="${1:?用法: build.sh <Origami.app 路径> [签名身份]}"
@@ -20,9 +18,8 @@ SDK="$(xcrun --show-sdk-path)"
 EXT_ID="dev.vela.origami.finder"     # 必须以主应用 bundle id 为前缀
 EXT_NAME="OrigamiFinder"
 
-# 版本与主应用保持一致（读 tauri.conf.json，失败则 0.0.0）。
-VERSION="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version","0.0.0"))' \
-  "$DIR/../src-tauri/tauri.conf.json" 2>/dev/null || echo 0.0.0)"
+# 版本与主应用保持一致。
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")"
 
 APPEX="$APP/Contents/PlugIns/$EXT_NAME.appex"
 echo "==> 目标扩展: $APPEX (v$VERSION, 身份: $IDENTITY)"

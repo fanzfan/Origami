@@ -1,13 +1,15 @@
 [package]
 name = "origami-gpui"
-version = "0.1.0"
+# 应用和所有安装包的版本号；发布标签 v<版本> 必须与它一致。
+version = "0.3.0"
 edition = "2021"
 description = "Origami 的 GPUI 原生界面：打开、浏览、编辑、解压、压缩归档，复用 origami-core 引擎"
 publish = false
 
-# 独立工作区：GPUI 依赖树与 Tauri 应用分开锁定，互不影响。
-# origami-core 以路径依赖引入，引擎代码只有一份。
+# 引擎在 crates/core（不依赖 UI）。列入 default-members，这样在本目录直接 `cargo test` 也会覆盖引擎。
 [workspace]
+members = [".", "../core"]
+default-members = [".", "../core"]
 
 [[bin]]
 name = "origami-gpui"

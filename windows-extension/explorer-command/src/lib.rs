@@ -5,7 +5,7 @@
 //!   Origami 压缩为 ZIP / 7Z / 详细设置        → Origami.exe --compress=<zip|7z|ask> "<路径>" …
 //!   Origami 智能解压 / 解压到…                  → Origami.exe --extract=<smart|ask> "<路径>" …
 //! 解压项仅在选中项全是压缩包时显示（GetState 动态返回 ECS_HIDDEN）。
-//! 主程序的单实例逻辑（src-tauri/src/cli.rs）会把它们汇入运行中的实例。
+//! 主程序的单实例逻辑（crates/gpui-app/src/instance.rs）会把它们汇入运行中的实例。
 //!
 //! 每个动作是一个独立的顶层命令，对应各自的 CLSID，全部由本 DLL 提供，
 //! 并在 AppxManifest.xml 里各注册一条 Verb。换 windows crate 版本时

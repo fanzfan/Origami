@@ -13,7 +13,7 @@
 #
 # 产物：crates/gpui-app/target/release/bundle/Origami.app
 #       crates/gpui-app/target/release/bundle/Origami_<版本>_<架构>.dmg
-# 标识符与 Tauri 版相同（dev.vela.origami），文件关联、深链和已存密码都按它识别。
+# 标识符 dev.vela.origami 不能改，文件关联、深链和已存密码都按它识别。
 set -eu
 
 FINDER=0
@@ -57,8 +57,8 @@ else
   case "$(uname -m)" in arm64) ARCH=aarch64 ;; *) ARCH=x64 ;; esac
   cp "$TARGET/release/origami-gpui" "$APP/Contents/MacOS/Origami"
 fi
-cp "$ROOT/src-tauri/icons/icon.icns" "$ROOT"/src-tauri/icons/filetypes/*.icns "$APP/Contents/Resources/"
-python3 "$CRATE/macos/info_plist.py" "$ROOT" "$APP/Contents/Info.plist"
+cp "$CRATE/icons/icon.icns" "$CRATE"/icons/filetypes/*.icns "$APP/Contents/Resources/"
+python3 "$CRATE/macos/info_plist.py" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 
 if security find-identity -v -p codesigning | grep -qF "$SIGN_ID"; then

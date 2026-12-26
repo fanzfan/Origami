@@ -1,18 +1,13 @@
 //! 平台能力：密码库、系统认证、文件关联、右键菜单、窗口材质。负责人：platform 模块。
 //!
-//! 与 Tauri 无关的模块直接用 `#[path]` 引用 `src-tauri/src/` 下的同一份源码，不复制；
-//! 依赖 `tauri::AppHandle` 的（passwords）在这里改写为用 `crate::paths`。
-//!
 //! 对外只暴露统一门面，不支持的平台返回安全默认值：
 //! - [`auth`]：`available` / `authenticate`（展示明文密码前的系统认证）；
 //! - [`shell_menu`]：`supported` / `installed` / `install` / `uninstall`；
 //! - [`file_icon`]：列表里的系统文件图标（仅 macOS）；
 //! - [`assoc`]：`supported` / `list` / `set`；
 //! - [`material`]：`apply` / `root_background_alpha`；
-//! - [`passwords`]：密码库（索引与 Tauri 版共用）；
+//! - [`passwords`]：密码库（系统凭据库 + 本地索引）；
 //! - [`window_drag`]：按住内容拖动窗口。
-//!
-//! `#[path]` 以本文件所在目录（`crates/gpui-app/src/platform/`）为基准。
 pub mod assoc;
 pub mod auth;
 pub mod file_icon;
@@ -21,36 +16,29 @@ pub mod passwords;
 pub mod shell_menu;
 pub mod window_drag;
 
-// ---- 直接复用 Tauri 版的平台源码 ----
+// ---- 各平台的实现，由上面的门面调用 ----
 
 /// 系统认证（Touch ID / Windows Hello）。三个平台都编译（其它平台是放行的桩）。
-#[path = "../../../../src-tauri/src/sysauth.rs"]
 mod sysauth;
 
 #[cfg(target_os = "windows")]
-#[path = "../../../../src-tauri/src/winassoc.rs"]
 #[allow(dead_code)]
 mod winassoc;
 
 #[cfg(target_os = "windows")]
-#[path = "../../../../src-tauri/src/winmenu.rs"]
 mod winmenu;
 
 #[cfg(target_os = "windows")]
-#[path = "../../../../src-tauri/src/winmat.rs"]
 #[allow(dead_code)]
 mod winmat;
 
 #[cfg(target_os = "macos")]
-#[path = "../../../../src-tauri/src/macassoc.rs"]
 mod macassoc;
 
 #[cfg(target_os = "macos")]
-#[path = "../../../../src-tauri/src/sysicon.rs"]
 mod sysicon;
 
 #[cfg(target_os = "macos")]
-#[path = "../../../../src-tauri/src/services.rs"]
 #[allow(dead_code)]
 mod services;
 

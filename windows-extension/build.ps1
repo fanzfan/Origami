@@ -27,7 +27,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # 带包标识的 COM 代理进程看不到 %LOCALAPPDATA% 下的普通目录（AppData 虚拟化；
 # Programs 子目录除外），外部位置放在那里会导致激活报 0x80070003、菜单不出现。
-# NSIS 安装包已通过 src-tauri/windows/installer-hooks.nsh 默认装到 Programs\Origami。
+# NSIS 安装包已通过 crates/gpui-app/windows/installer.nsi 默认装到 Programs\Origami。
 $appDirFull = [IO.Path]::GetFullPath($AppDir).TrimEnd('\')
 $localApp = [IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd('\')
 if ($appDirFull.StartsWith("$localApp\", "OrdinalIgnoreCase") -and
@@ -49,11 +49,11 @@ Write-Host "› 复制 DLL 到应用目录：$AppDir"
 Copy-Item $dll "$AppDir/origami_explorer_command.dll" -Force
 Copy-Item "$here/AppxManifest.xml" "$AppDir/AppxManifest.xml" -Force
 
-# Assets：稀疏包要求存在 Logo 资源。优先用仓库内的真实图标（src-tauri/icons），
+# Assets：稀疏包要求存在 Logo 资源。优先用仓库内的真实图标（crates/gpui-app/icons），
 # 找不到再退化为复制 AppDir 里任一 png 占位。
 $assets = "$AppDir/Assets"
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
-$repoIcons = Resolve-Path "$here/../src-tauri/icons" -ErrorAction SilentlyContinue
+$repoIcons = Resolve-Path "$here/../crates/gpui-app/icons" -ErrorAction SilentlyContinue
 foreach ($n in @("StoreLogo.png","Square150x150Logo.png","Square44x44Logo.png")) {
   if (Test-Path "$assets/$n") { continue }
   if ($repoIcons -and (Test-Path "$repoIcons/$n")) {

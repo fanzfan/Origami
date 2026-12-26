@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
-"""生成 GPUI 版 Origami.app 的 Info.plist。
+"""生成 Origami.app 的 Info.plist。
 
-URL scheme、各格式的文档类型和图标直接取自 src-tauri/Info.plist，版本号、标识符、分卷扩展名
-取自 tauri.conf.json，与 Tauri 版只维护一份；这里只补 tauri-bundler 会自动填的基础键。
+以同目录的 Info.plist（URL scheme、文档类型和图标）为底，补上基础键；版本号取自 ../Cargo.toml。
 
-用法：info_plist.py <仓库根目录> <输出路径>
+用法：info_plist.py <输出路径>
 """
-import json
 import pathlib
 import plistlib
+import re
 import sys
 
-root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-conf = json.loads((root / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-info = plistlib.loads((root / "src-tauri/Info.plist").read_bytes())
+here = pathlib.Path(__file__).resolve().parent
+info = plistlib.loads((here / "Info.plist").read_bytes())
+# macOS 自带的 python3 没有 tomllib；[package] 的 version 是文件里第一个顶格的 version。
+manifest = (here.parent / "Cargo.toml").read_text(encoding="utf-8")
+version = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)
 
 info.update(
     CFBundleDevelopmentRegion="en",
     # 没有 .lproj 目录，靠这个键让系统菜单、文件选择框等跟随中文系统。
     CFBundleLocalizations=["en", "zh-Hans"],
-    CFBundleName=conf["productName"],
-    CFBundleDisplayName=conf["productName"],
-    CFBundleExecutable=conf["mainBinaryName"],
-    CFBundleIdentifier=conf["identifier"],
+    CFBundleName="Origami",
+    CFBundleDisplayName="Origami",
+    CFBundleExecutable="Origami",
+    CFBundleIdentifier="dev.vela.origami",
     CFBundleInfoDictionaryVersion="6.0",
     CFBundlePackageType="APPL",
-    CFBundleShortVersionString=conf["version"],
-    CFBundleVersion=conf["version"],
+    CFBundleShortVersionString=version,
+    CFBundleVersion=version,
     CFBundleIconFile="icon.icns",
     LSApplicationCategoryType="public.app-category.utilities",
     # GPUI 的着色器以 macOS 12 为下限。
@@ -34,18 +35,4 @@ info.update(
     NSHighResolutionCapable=True,
 )
 
-# src-tauri/Info.plist 已逐个声明各压缩格式；只在 tauri.conf.json 里的（分卷首卷）在这里补上。
-types = info["CFBundleDocumentTypes"]
-known = {ext for t in types for ext in t.get("CFBundleTypeExtensions", [])}
-for assoc in conf["bundle"]["fileAssociations"]:
-    exts = [e for e in assoc["ext"] if e not in known]
-    if exts:
-        types.append(
-            {
-                "CFBundleTypeName": assoc["description"],
-                "CFBundleTypeRole": assoc["role"],
-                "CFBundleTypeExtensions": exts,
-            }
-        )
-
-out.write_bytes(plistlib.dumps(info))
+pathlib.Path(sys.argv[1]).write_bytes(plistlib.dumps(info))

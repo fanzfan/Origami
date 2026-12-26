@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Origami 的归档引擎：格式识别、列表、解压、压缩、编辑、预览与分卷处理，不依赖任何 UI 框架"
 publish = false
-# 本 crate 是 src-tauri 工作区的成员（工作区根在 src-tauri/Cargo.toml），共用 Cargo.lock 与 target/。
-workspace = "../../src-tauri"
+# 工作区根在 crates/gpui-app/Cargo.toml，共用 Cargo.lock 与 target/。
+workspace = "../gpui-app"
 
 [lib]
 name = "origami_core"

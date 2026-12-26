@@ -1,9 +1,9 @@
-# GPUI 版 macOS 待办
+# macOS 待办
 
 2026-12-23 在 Apple Silicon 的 macOS 27.3 上做过一轮真机验证，通过的部分已并入 [`README.md`](README.md)。
 这里只留没验证的和没做的，跑通一项删一项，清空后删掉本文件。
 
-访达相关的功能只对 `.app` 有效。包的标识符与 Tauri 版相同，验证“双击打开”和右键菜单前，先退出正在运行的
+访达相关的功能只对 `.app` 有效。包的标识符与 0.2.x 的 Tauri 版相同，验证“双击打开”和右键菜单前，先退出正在运行的
 Tauri 版和 `cargo run` 的进程，再把 `/Applications/Origami.app` 换成新产物（原来的先改名备份）并启动一次。
 
 ## 没验证
@@ -30,6 +30,5 @@ Tauri 版和 `cargo run` 的进程，再把 `/Applications/Origami.app` 换成�
 
 - Developer ID 签名和公证。没有它，用户首次打开要手动放行，发布的 dmg 也不能带 FinderSync 扩展。
 - PR 上的 macOS 常规检查（目前只有发布流程会在 macOS 上编译和测试）。
-- 拖出和“用默认程序打开”解压的缓存（`~/Library/Caches/dev.vela.origami/{drag,open}`）不会自动清理，
-  Tauri 版也是如此。
+- 拖出和“用默认程序打开”解压的缓存（`~/Library/Caches/dev.vela.origami/{drag,open}`）不会自动清理。
 - `.lproj` 资源：访达和“关于”面板里的应用名固定为 Origami。

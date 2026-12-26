@@ -4,13 +4,12 @@
 #   Requires the MSVC Rust toolchain and NSIS 3 (`winget install NSIS.NSIS`).
 #
 # Output: crates/gpui-app/target/release/bundle/Origami_<version>_x64-setup.exe
-# The version comes from src-tauri/tauri.conf.json, shared with the macOS bundle.
+# The version comes from crates/gpui-app/Cargo.toml, shared with the macOS bundle.
 [CmdletBinding()]
 param([switch] $SkipBuild)
 
 $ErrorActionPreference = "Stop"
 $crate = Split-Path -Parent $PSScriptRoot
-$root = (Resolve-Path (Join-Path $crate "../..")).Path
 
 $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
 if (-not $makensis) { $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe" }
@@ -27,7 +26,8 @@ if (-not $SkipBuild) {
 $exe = Join-Path $crate "target\release\origami-gpui.exe"
 if (-not (Test-Path $exe)) { throw "$exe not found; run without -SkipBuild" }
 
-$version = (Get-Content -Raw (Join-Path $root "src-tauri/tauri.conf.json") | ConvertFrom-Json).version
+# The [package] version is the first `version = ` line in the manifest.
+$version = (Select-String -Path (Join-Path $crate "Cargo.toml") -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $bundle = Join-Path $crate "target\release\bundle"
 New-Item -ItemType Directory -Force $bundle | Out-Null
 $out = Join-Path $bundle "Origami_${version}_x64-setup.exe"

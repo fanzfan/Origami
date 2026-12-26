@@ -1,8 +1,7 @@
-//! 密码库（Tauri 版 `passwords.rs` 的移植）：明文只存系统凭据库（服务名
-//! `dev.vela.origami.passwords`），索引存 `paths::data_dir()/passwords.json`，与 Tauri 版共用
-//! （同一文件、同一字段名、同一保险库项），两个版本看到的是同一份密码。
+//! 密码库：明文只存系统凭据库（服务名
+//! `dev.vela.origami.passwords`），索引存 `paths::data_dir()/passwords.json`。
+//! 文件名、字段名、指纹算法和保险库项都沿用 0.2.x（Tauri 版），升级后已存的密码仍然可用，不要改动。
 //!
-//! 与 Tauri 版的差别只在存储位置的来源（`crate::paths` 代替 `AppHandle`），以及把
 //! “索引文件 + 凭据库”抽成 [`Store`]，便于单元测试迁移逻辑而不碰真实钥匙串。
 //!
 //! 规则（AGENTS.md）：

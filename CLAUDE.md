@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Origami is a cross-platform (macOS / Windows) archive manager with two front ends. The GPUI one (`crates/gpui-app/`, its own Cargo workspace; see its `README.md`) is what Releases ship since 0.3.0. The Tauri one is no longer published but must keep building: Tauri 2 + Rust backend in `src-tauri/`, React 18 + TypeScript + Vite frontend in `src/`. The architecture section below describes the Tauri version and the shared engine. The archive engine is a separate, Tauri-free crate in `crates/core/` (`origami-core`), a member of the Cargo workspace rooted at `src-tauri/Cargo.toml`.
+Origami is a cross-platform (macOS / Windows) archive manager. The app is native GPUI (`crates/gpui-app/`, also the root of the Cargo workspace; see its `README.md`). The archive engine is a separate, UI-free crate in `crates/core/` (`origami-core`) and a member of that workspace. A Tauri front end shipped up to 0.2.0 and has been removed; "Tauri 版" in source comments refers to it.
 
 The rules shared by every coding agent (verification, cross-platform checklists, i18n, code conventions) live in `AGENTS.md` and are imported below. Add rules that apply to all agents there, not here; this file only adds commands and the architecture that takes several files to piece together.
 
@@ -10,73 +10,55 @@ The rules shared by every coding agent (verification, cross-platform checklists,
 
 ## Commands
 
-```bash
-npm install
-npm run tauri dev                 # Vite on :1420 (strictPort) + the Rust app
-npx tsc --noEmit                  # frontend typecheck; no linter/formatter is configured
-cd src-tauri && cargo check
-```
-
-Tests are Rust-only (there are no frontend tests):
+Run cargo from `crates/gpui-app`: `.cargo/config.toml` (static CRT on Windows) is looked up from the working directory. No linter/formatter is configured.
 
 ```bash
-cd src-tauri && cargo test                                           # unit + integration tests, app and engine (both are default-members)
-cd src-tauri && cargo test --lib                                     # unit tests only: crates/core/src/*.rs + lib.rs
-cd src-tauri && cargo test --test engine                             # create/list/extract/edit round-trips per format
-cd src-tauri && cargo test -p origami-core                           # engine only; doesn't build Tauri
-cd src-tauri && cargo test --lib content_wins_over_wrong_extension   # one test, by name filter
+cd crates/gpui-app
+cargo run -- path/to/archive.zip
+cargo check --locked
+cargo test --locked                                     # app + engine (both are default-members)
+cargo test --locked -p origami-core                     # engine only; doesn't build GPUI
+cargo test --locked -p origami-core --test engine       # create/list/extract/edit round-trips per format
+cargo test --locked content_wins_over_wrong_extension   # one test, by name filter
 ```
 
-- `crates/core/tests/engine.rs` calls the engine functions directly with `Ctx::silent()` (no Tauri). When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `crates/core/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift. The RAR tests (`rar_volumes`, `rar_preview_limit`) live there too.
-- `tests/services.rs` (Finder Quick Actions; it shells out to `plutil`) is `#![cfg(target_os = "macos")]` and runs 0 tests elsewhere.
-- On Windows, integration-test binaries need the Common Controls v6 manifest that tauri-build only embeds into bin targets. `build.rs` adds it to test targets; without it, the test exe dies at startup with `STATUS_ENTRYPOINT_NOT_FOUND` (`TaskDialogIndirect`).
+- `crates/core/tests/engine.rs` calls the engine functions directly with `Ctx::silent()`. When you change `CreateOptions` / `ExtractOptions` / `ListOptions` or a function signature in `crates/core/`, update the helpers at the top of that file too; `cargo check` doesn't build tests and won't catch the drift. The RAR tests (`rar_volumes`, `rar_preview_limit`) are next to it.
+- The Finder Quick Action test in `src/platform/services.rs` shells out to `plutil` and only exists on macOS.
 
-Packaging and platform extras:
+Packaging:
 
-- `npm run tauri build`: bundles per `src-tauri/tauri.conf.json` (`app`, `dmg`, `nsis`). The NSIS installer is per-user and installs to `%LOCALAPPDATA%\Programs\Origami`, not Tauri's default `%LOCALAPPDATA%\Origami` (`src-tauri/windows/installer-hooks.nsh`; the Win11 context-menu package can't load from the latter).
-- `npm run build:mac`: `.app` plus the embedded FinderSync extension (`finder-extension/build.sh`). Run `scripts/setup_local_signing.sh` once first; macOS won't load an ad-hoc-signed Finder extension, and the `.dmg` from `tauri build` doesn't contain it.
-- `pwsh -File build_windows_msix.ps1 [-SkipAppBuild] [-Register]`: Origami.exe + NSIS + the Win11 context-menu DLL + a self-signed sparse MSIX. `-Register` needs Developer Mode and admin.
-- `cd src-tauri && cargo run --example install_services [-- uninstall]`: install or remove the Finder Quick Actions by hand (macOS).
-- GPUI packaging: `crates/gpui-app/macos/bundle.sh [--universal] [--dmg] [--finder]` and `pwsh -File crates/gpui-app/windows/installer.ps1` (needs NSIS 3); both write to `crates/gpui-app/target/release/bundle/`.
-- Release: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds and checks the **GPUI** macOS universal dmg and Windows NSIS installer, then creates a draft Release. The tag must match `version` in `tauri.conf.json`; the versions in `package.json` and `Cargo.toml` are not used. A manual `workflow_dispatch`, or a PR that touches the packaging files, only builds and uploads the installers as artifacts.
-
-A binary built with plain `cargo build`/`cargo run` (not through the tauri CLI) loads its frontend from the Vite dev server at `localhost:1420`. If that server isn't running, no window runs any JS, which looks like a WebView bug. Start `npm run dev` first or use `npm run tauri dev`.
+- `crates/gpui-app/macos/bundle.sh [--universal] [--dmg] [--finder]` and `pwsh -File crates/gpui-app/windows/installer.ps1` (needs NSIS 3); both write to `crates/gpui-app/target/release/bundle/`. `--finder` embeds the FinderSync extension (`finder-extension/build.sh`) and needs `scripts/setup_local_signing.sh` run once first; macOS won't load an ad-hoc-signed Finder extension.
+- `pwsh -File build_windows_msix.ps1 [-SkipAppBuild] [-Register]`: the installer above + the Win11 context-menu DLL + a self-signed sparse MSIX. `-Register` needs Developer Mode and admin.
+- The Windows installer is per-user and installs to `%LOCALAPPDATA%\Programs\Origami`; the Win11 context-menu package can't load from other folders under `%LOCALAPPDATA%`.
+- Release: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds and checks the macOS universal dmg and Windows NSIS installer, then creates a draft Release. The tag must match `version` in `crates/gpui-app/Cargo.toml`. A manual `workflow_dispatch`, or a PR that touches the packaging files, only builds and uploads the installers as artifacts.
 
 ## Architecture
 
-### One bundle, three windows
+### Launch → window
 
-`src/main.tsx` picks the root component by query string: `?mini=1` → `MiniProgress` (quick-task progress), `?ask=1` → `AskDialog` (compress/extract settings in a standalone window), otherwise `App`. `main` is declared in `tauri.conf.json` and created hidden; `mini` and `ask` are created at runtime by `spawn_mini_window` / `spawn_ask_window` in `lib.rs`. `main.tsx` applies settings itself because `mini`/`ask` never mount `App`. It also sets the `data-platform` / `data-window` / `data-effects` attributes on `<html>` that `styles.css` keys off.
+`main.rs` parses argv (`parse_args`) into `Launch`:
 
-`src-tauri/capabilities/default.json` lists the window labels and the core/plugin permissions. A new window label, or a new frontend call to a window or plugin API, needs an entry there.
+- `Main`: bare paths. A single archive opens; anything else goes to the create dialog.
+- `Quick`: `--compress=<zip|7z|…>`, `--extract=<smart|here|folder>`. Runs in the `mini.rs` progress window without opening the main window; password-protected archives are handed to the main window at the end.
+- `Ask`: `--compress=ask`, `--extract=ask`. Runs in the standalone `ask.rs` window.
 
-### OS launch actions → `PendingAction` → window
+`origami://create|extract?format=…&mode=…&p=<base64url path>` deep links map to the same flags. On macOS, file opens and deep links (Finder Quick Actions from `platform/services.rs`, the FinderSync extension) arrive as URLs through `open_urls.rs`, which converts them to equivalent arguments. On Windows, the classic menu (`platform/winmenu.rs`) and the Win11 `IExplorerCommand` DLL (`windows-extension/`) only launch `Origami.exe` with these flags. `instance.rs` forwards a second process's arguments to the running one.
 
-Every external entry point turns into `PendingAction { Open | Create{format} | Extract{mode} }` and goes through `dispatch_actions` in `lib.rs`:
+### Main window and jobs
 
-- **macOS**: `RunEvent::Opened` delivers file URLs and `origami://create|extract?format=…&mode=…&p=<base64url path>` deep links. The Finder Quick Actions (`services.rs`) and the FinderSync extension produce these.
-- **Windows/Linux**: `cli.rs` parses argv: bare paths mean open, `--compress=<zip|7z|…|ask>`, `--extract=<smart|here|folder|ask>`, or a deep-link string. It runs at startup (`setup`) and on single-instance forwarding. The classic menu (`winmenu.rs`) and the Win11 `IExplorerCommand` DLL (`windows-extension/`) only launch `Origami.exe` with these flags.
+- Views (`src/views/`) only display and select; they emit `AppAction` (`model.rs`), and `main_window.rs` calls the engine and handles progress and password retries.
+- `jobs::spawn` runs long engine operations on their own thread. The progress sink writes a shared `Snapshot` that the UI polls; `Job::cancel` trips the `CancelToken`.
+- Engine entry points return `origami_core::Error` (`PasswordRequired`, `Cancelled`, `MissingVolumes`, `SpannedZipUnsupported`, `SplitArchiveReadonly`, `Other(anyhow::Error)`), which `JobError::from_engine` turns into a cloneable form. Each variant's `Display` is a token (`PASSWORD_REQUIRED`, `CANCELLED`, `MISSING_VOLUMES: …`, …) that `i18n::explain_error` translates. Inside the engine, code stays on `anyhow` and raises the typed variant (`return Err(Error::Cancelled.into())`, or `Error::Cancelled.into_io()` inside `Read`/`Write`); `Error::classify` at the public boundary recognizes `PasswordRequired` and `Cancelled` anywhere in the chain. The other typed variants come back as themselves only when they are the outermost error, so don't add context to an error a caller needs to match on.
+- Passwords: list/extract take an explicit `password` plus `LazyPasswords`, which reads the credential store only after the explicit password fails, so opening an archive doesn't trigger a Keychain prompt.
 
-Routing: actions that need input (`format == "ask"` or `mode == "ask"`) go to the `PendingAsk` queue and are handled by the `ask` window (`take_ask_actions` → `finish_ask_window`). Everything else goes to `Pending`. If every action is quick and `main` is hidden, `QuickLaunch` is set and the visible `mini` window runs the job (`take_pending_actions` → create/extract → `end_quick_job`). `end_quick_job` exits the app on success if `main` was never shown, and shows `main` on failure. Otherwise `main` is shown and `App.tsx` drains the queue on the `deep-link-available` event.
+### Archive engine (`crates/core/`)
 
-Never drive work from the hidden `main` window. On Windows, a hidden WebView2 may not run JS, and `App`'s drain returns early while the window is invisible so that it doesn't race `mini` for the destructive `take_pending_actions`. For the same reason, runtime windows are built visible with a `background_color` (to avoid a white flash) rather than with `visible: false`.
-
-### Jobs, progress, errors
-
-- Long operations (extract, create, add/remove, test) take a frontend-generated `jobId` (`newJobId()` in `api.ts`). `Jobs` maps it to a `CancelToken` (`cancel_job`), and the work runs in `spawn_blocking` with an engine `Ctx` built by `job_ctx` in `lib.rs` (progress sink + cancel token).
-- Progress uses a single global `job-progress` event (`{jobId, current, total, file, done}`). The engine reports through the `ProgressSink` trait (throttled by the `Tracker` in `crates/core/src/extract.rs`); `EmitProgress` in `lib.rs` is the only adapter and turns each report into that event, consumed through `api.onProgress`. Listeners must filter by `jobId`.
-- Engine entry points return `origami_core::Error` (`PasswordRequired`, `Cancelled`, `MissingVolumes`, `SpannedZipUnsupported`, `SplitArchiveReadonly`, `Other(anyhow::Error)`). Each variant's `Display` is the token the frontend compares against (`PASSWORD_REQUIRED`, `CANCELLED`, `MISSING_VOLUMES: …`, …). Inside the engine, code stays on `anyhow` and raises the typed variant (`return Err(Error::Cancelled.into())`, or `Error::Cancelled.into_io()` inside `Read`/`Write`); `Error::classify` at the public boundary recognizes `PasswordRequired` and `Cancelled` anywhere in the chain (by type, or by their token text when a library turned them into strings). The other typed variants come back as themselves only when they are the outermost error; once wrapped in `.context(...)` they stay `Error::Other`, so the frontend text is the same full chain as before. Don't add context to an error a caller needs to match on. Errors reach the frontend as strings via `engine_err` / `err_str` in `lib.rs`, unchanged from before the split.
-- Passwords: list/extract take an explicit `password` plus `passwords::LazyPasswords`, which reads the credential store only after the explicit password fails, so opening an archive doesn't trigger a Keychain prompt. A successful extract with a typed password saves it (`passwords::add` + `mark_used`).
-
-### Archive engine (`crates/core/`, re-exported in the app as `archive`)
-
-- `detect_format` (`mod.rs`) trusts content over the extension. It sniffs magic bytes. For single-stream `.gz/.bz2/.xz/.zst` it decompresses the first 512 bytes to decide between tar and a single file. It also scans for 7z/RAR signatures behind SFX stubs, and treats a file as zip only if its central directory actually opens. The frontend checks the extension first (no IO) and calls `probe_archive` only when the name is inconclusive.
+- `detect_format` (`lib.rs`) trusts content over the extension. It sniffs magic bytes. For single-stream `.gz/.bz2/.xz/.zst` it decompresses the first 512 bytes to decide between tar and a single file. It also scans for 7z/RAR signatures behind SFX stubs, and treats a file as zip only if its central directory actually opens. The app checks the extension first (no IO) and probes the content only when the name is inconclusive.
 - Split volumes (`volume.rs`): the format comes from the logical name (`foo.7z.001` → `foo.7z`). `VolumeKind` is `numeric` (`.001`), `rarPart`, `rarOld`, or `zipSpanned`, and `ArchiveInfo.volumes` lists any missing parts.
 - Every extracted path goes through `sanitize_rel_path`, which strips absolute prefixes and `..`. When writing entry names, join path `.components()` with `/`; `to_string_lossy()` on a `PathBuf` produces backslash entry names on Windows.
-- No Tauri dependency: keep it that way. Long operations take `&Ctx` (`Arc<dyn ProgressSink>` + `CancelToken`); fallback passwords come in as `LazyPasswords`, whose provider closure the app supplies (`passwords::candidates`).
+- No UI dependency: keep it that way. Long operations take `&Ctx` (`Arc<dyn ProgressSink>` + `CancelToken`); fallback passwords come in as `LazyPasswords`, whose provider closure the app supplies (`platform::passwords::lazy`).
 - Non-UTF-8 entry names are decoded by `encoding.rs`: `chardetng` when `encoding == "auto"`, otherwise the explicit GBK / Big5 / Shift-JIS choice.
-- Serialized structs use `#[serde(rename_all = "camelCase")]`, and `src/api.ts` mirrors them by hand. Change both sides together.
 
 ### Platform modules
 
-Platform modules are `#[cfg]`-gated at their `mod` declarations in `lib.rs`: `services`, `macassoc`, `sysicon` are macOS-only; `winassoc`, `winmat`, `winmenu` are Windows-only; `cli` is non-macOS. On the other OS they are not compiled or type-checked at all. On Windows, the main window has its decorations removed in `setup` and the frontend draws the title bar. Adjustable acrylic opacity uses the undocumented `SetWindowCompositionAttribute` (`winmat.rs`) because Tauri's `setEffects` can't change opacity. Settings persist in `localStorage["settings"]` (`src/settings.ts`).
+`src/platform/mod.rs` exposes one facade per capability (`auth`, `shell_menu`, `file_icon`, `assoc`, `material`, `passwords`, `window_drag`); the implementations are `#[cfg]`-gated there: `services`, `macassoc`, `sysicon` are macOS-only; `winassoc`, `winmat`, `winmenu` are Windows-only. On the other OS they are not compiled or type-checked at all. Adjustable acrylic opacity uses the undocumented `SetWindowCompositionAttribute` (`winmat.rs`) because the Win11 system backdrop has no opacity setting. Settings persist in `gpui-settings.json` (`settings.rs`).
