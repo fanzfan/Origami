@@ -170,9 +170,9 @@ pub fn archive_stem(path: &Path) -> String {
 }
 
 fn set_mtime(path: &Path, mtime: Option<i64>) {
-    if let Some(m) = mtime {
-        let t = filetime::FileTime::from_unix_time(m, 0);
-        let _ = filetime::set_file_mtime(path, t);
+    if let Some(modified) = mtime.and_then(crate::dostime::system_time) {
+        let times = std::fs::FileTimes::new().set_modified(modified);
+        let _ = std::fs::set_times(path, times);
     }
 }
 

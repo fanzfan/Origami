@@ -110,7 +110,7 @@ mod windows_impl {
 
     pub fn available() -> bool {
         UserConsentVerifier::CheckAvailabilityAsync()
-            .and_then(|op| op.get())
+            .and_then(|op| op.join())
             .map(|a| a == UserConsentVerifierAvailability::Available)
             .unwrap_or(false)
     }
@@ -139,7 +139,7 @@ mod windows_impl {
         };
 
         let result = op
-            .get()
+            .join()
             .map_err(|e| anyhow::anyhow!("Windows Hello 验证失败: {e}"))?;
         Ok(result == UserConsentVerificationResult::Verified)
     }
