@@ -452,10 +452,10 @@ fn zip_method(opts: &CreateOptions) -> zip::CompressionMethod {
 fn zip_options(
     f: &SourceFile,
     opts: &CreateOptions,
-) -> anyhow::Result<zip::write::FullFileOptions<'static>> {
+) -> anyhow::Result<zip::write::FullFileOptions<'static, 'static>> {
     use zip::write::FileOptions;
     let method = zip_method(opts);
-    let mut o: zip::write::FullFileOptions<'static> = FileOptions::default()
+    let mut o: zip::write::FullFileOptions<'static, 'static> = FileOptions::default()
         .compression_method(method)
         .unix_permissions(file_mode(&f.abs).unwrap_or(0o644))
         .large_file(true);
@@ -468,7 +468,7 @@ fn zip_options(
             o = o.last_modified_time(t);
         }
         if let Some(ut) = dostime::ut_field(secs) {
-            o.add_extra_data(dostime::UT_HEADER_ID, ut, false)?;
+            o.add_extra_field(dostime::UT_HEADER_ID, ut, false)?;
         }
     }
     Ok(o)
@@ -711,7 +711,7 @@ fn raw_copy_reader<W: Write + std::io::Seek, R: Read + std::io::Seek>(
     };
     let ar = zip::ZipArchive::new(reader)?;
     t.check()?;
-    // 不能用 raw_copy_file：它会丢弃扩展字段（UT 时间戳）。
+    // 不用 raw_copy_file：它按解析后的属性重建条目头，merge_archive 则原样保留扩展字段。
     w.merge_archive(ar)?;
     t.check()?;
     Ok(())
@@ -952,8 +952,8 @@ fn file_mode(p: &Path) -> Option<u32> {
 }
 
 fn file_mtime_unix(p: &Path) -> Option<i64> {
-    let meta = std::fs::metadata(p).ok()?;
-    Some(filetime::FileTime::from_last_modification_time(&meta).unix_seconds())
+    let modified = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(dostime::unix_seconds(modified))
 }
 
 // ---------------- 7Z ----------------
@@ -994,15 +994,24 @@ fn create_7z(
     methods.push(content);
     w.set_content_methods(methods);
 
+    // `from_path` 在 Unix 上会写权限属性。同一归档里要么所有条目都有属性，要么都没有：
+    // 只有部分条目带属性时，libarchive（macOS 归档实用工具、Windows 资源管理器）会报归档损坏。
+    // 所以目录也用 `from_path`，符号链接手动补上。
     for f in files {
         t.check()?;
         if f.is_dir {
-            w.push_archive_entry::<File>(ArchiveEntry::new_directory(&f.rel), None)?;
+            let entry = ArchiveEntry::from_path(&f.abs, f.rel.clone());
+            w.push_archive_entry::<File>(entry, None)?;
         } else if f.is_symlink {
             // Store symlink target as file content (7z convention uses attributes; keep simple).
             let target = std::fs::read_link(&f.abs)?;
             let data = target.to_string_lossy().into_owned().into_bytes();
-            let entry = ArchiveEntry::new_file(&f.rel);
+            let mut entry = ArchiveEntry::new_file(&f.rel);
+            if cfg!(unix) {
+                entry.has_windows_attributes = true;
+                // 普通文件 0644，编码方式与 `from_path` 相同。
+                entry.windows_attributes = 0x20 | 0x8000 | (0o100644 << 16);
+            }
             w.push_archive_entry(entry, Some(std::io::Cursor::new(data)))?;
         } else {
             t.set_file(&f.rel);

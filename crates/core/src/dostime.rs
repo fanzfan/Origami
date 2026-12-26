@@ -9,10 +9,32 @@
 //! 时区数据，不受此限制，并按给定时刻（而非当前）判断夏令时。
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 use zip::extra_fields::ExtraField;
 
 /// 扩展时间戳字段的 header ID。
 pub(crate) const UT_HEADER_ID: u16 = 0x5455;
+
+/// Unix 秒 → 系统时间；归档里的时间不可信，超出平台可表示范围时返回 `None`。
+pub(crate) fn system_time(secs: i64) -> Option<SystemTime> {
+    let offset = StdDuration::from_secs(secs.unsigned_abs());
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(offset)
+    } else {
+        UNIX_EPOCH.checked_sub(offset)
+    }
+}
+
+/// 系统时间 → Unix 秒，向下取整（1970 年以前的小数秒也是）。
+pub(crate) fn unix_seconds(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => {
+            let d = e.duration();
+            -(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0)
+        }
+    }
+}
 
 /// 本地墙上时间 → Unix 秒。
 fn local_to_unix(naive: NaiveDateTime) -> Option<i64> {
@@ -91,4 +113,21 @@ pub(crate) fn ut_field(secs: i64) -> Option<[u8; 5]> {
     data[0] = 0b001; // 仅修改时间
     data[1..].copy_from_slice(&secs.to_le_bytes());
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_time_round_trips_and_rejects_overflow() {
+        for secs in [0, 1, -1, 1_798_037_760, -86_400] {
+            assert_eq!(unix_seconds(system_time(secs).unwrap()), secs);
+        }
+        let half = UNIX_EPOCH - StdDuration::from_millis(500);
+        assert_eq!(unix_seconds(half), -1);
+        // 只要求不 panic；能否表示取决于平台。
+        let _ = system_time(i64::MAX);
+        let _ = system_time(i64::MIN);
+    }
 }
