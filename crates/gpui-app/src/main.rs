@@ -23,6 +23,7 @@ mod main_window;
 mod mini;
 mod model;
 mod open_urls;
+mod opened;
 mod paths;
 mod platform;
 mod settings;
@@ -38,7 +39,7 @@ use gpui_kit::*;
 use main_window::OrigamiWindow;
 use mini::{MiniWindow, QuickTask};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 命令行解析结果。
 #[derive(Debug, PartialEq)]
@@ -165,15 +166,19 @@ pub fn open_main_window_with(paths: Vec<PathBuf>, cx: &mut App) {
             }
             view
         });
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |v, cx| v.should_close(window, cx)).unwrap_or(true)
+        });
         cx.default_global::<Dispatcher>().main = Some((window.window_handle(), view.downgrade()));
         view
     });
 }
 
 fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
-    // 同 Tauri 版：480×190，按界面缩放放大。
     let scale = settings::AppSettings::get(cx).scale;
-    let bounds = Bounds::centered(None, size(px(480. * scale), px(190. * scale)), cx);
+    let (w, h) = mini::SIZE;
+    let bounds = Bounds::centered(None, size(px(w * scale), px(h * scale)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -197,21 +202,46 @@ fn open_mini_window(tasks: Vec<QuickTask>, cx: &mut App) {
             platform::material::set_border_color(theme::palette(cx).bg_elev, window);
             view
         });
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| weak.update(cx, |v, _| v.should_close()).unwrap_or(true));
         cx.default_global::<Dispatcher>().mini = Some(view.downgrade());
         view
     });
 }
 
-/// 快捷任务、ask 请求的合并时间窗。资源管理器多选后用右键菜单时，每个文件各起一个
-/// 进程，参数陆续转发过来；在这段时间内到达的同类请求合并成一个任务。
-const BATCH_WINDOW: Duration = Duration::from_millis(350);
+/// 快捷任务、ask 请求的合并。资源管理器多选后用右键菜单时，每个文件各起一个进程，
+/// 参数陆续转发过来；同类请求要合并成一个任务，否则会压出好几个归档。
+///
+/// 每来一个请求就重新等 `QUIET`，机器慢、文件多时也能等齐；从第一个请求算起
+/// 最多等 `MAX`，免得一直不开始。
+#[derive(Clone, Copy)]
+struct BatchClock {
+    first: Instant,
+    last: Instant,
+}
+
+impl BatchClock {
+    const QUIET: Duration = Duration::from_millis(350);
+    const MAX: Duration = Duration::from_secs(5);
+
+    fn new(now: Instant) -> Self {
+        Self { first: now, last: now }
+    }
+
+    /// 还要等多久才开始处理；None 表示现在就处理。
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        let due = (self.last + Self::QUIET).min(self.first + Self::MAX);
+        due.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+}
 
 /// 主实例的启动请求调度（本进程的命令行和其他进程转发来的参数都走这里）。
 #[derive(Default)]
 struct Dispatcher {
     /// 等待合并的快捷任务 / ask 请求。
     batch: Vec<Launch>,
-    flush_scheduled: bool,
+    /// 有请求在等待合并时为 Some。
+    batch_clock: Option<BatchClock>,
     main: Option<(AnyWindowHandle, WeakEntity<OrigamiWindow>)>,
     mini: Option<WeakEntity<MiniWindow>>,
     /// 其他进程转发来的参数（单实例）。
@@ -279,13 +309,19 @@ fn dispatch(launch: Launch, cx: &mut App) {
         other => {
             let d = cx.default_global::<Dispatcher>();
             d.batch.push(other);
-            if d.flush_scheduled {
+            let now = Instant::now();
+            if let Some(clock) = &mut d.batch_clock {
+                clock.last = now;
                 return;
             }
-            d.flush_scheduled = true;
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(BATCH_WINDOW).await;
-                let _ = cx.update(flush_batch);
+            d.batch_clock = Some(BatchClock::new(now));
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Some(wait) = cx.update(|cx| {
+                    cx.default_global::<Dispatcher>().batch_clock.and_then(|c| c.remaining(Instant::now()))
+                }) {
+                    cx.background_executor().timer(wait).await;
+                }
+                cx.update(flush_batch);
             })
             .detach();
         }
@@ -294,7 +330,7 @@ fn dispatch(launch: Launch, cx: &mut App) {
 
 fn flush_batch(cx: &mut App) {
     let d = cx.default_global::<Dispatcher>();
-    d.flush_scheduled = false;
+    d.batch_clock = None;
     let batch = std::mem::take(&mut d.batch);
     let mini = d.mini.clone();
     let (quick, ask_extract, ask_compress) = merge_batch(batch);
@@ -357,12 +393,13 @@ fn quit_if_idle(cx: &mut App) {
     }
     let d = cx.default_global::<Dispatcher>();
     // 合并窗口内的请求、正在打开的窗口，稍后都会有窗口出现。
-    if d.flush_scheduled || d.opening > 0 {
+    if d.batch_clock.is_some() || d.opening > 0 {
         return;
     }
-    // 密码还在后台保存（可能在等钥匙串授权）：稍后再看。这期间本进程仍是主实例，
+    // 任务线程正在收尾（清理写了一半的文件），或密码还在后台保存（可能在等钥匙串授权）：
+    // 稍后再看。这期间本进程仍是主实例，
     // 转发来的请求照常处理。
-    if crate::platform::passwords::saves_in_flight() {
+    if jobs::any_running() || crate::platform::passwords::saves_in_flight() {
         if !std::mem::replace(&mut d.quit_retry_scheduled, true) {
             cx.spawn(async move |cx: &mut AsyncApp| {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
@@ -387,13 +424,18 @@ fn quit_if_idle(cx: &mut App) {
     pending.iter().for_each(|args| dispatch(parse_args(args), cx));
 }
 
-/// 菜单里的“退出”（⌘Q）：关掉所有窗口，其余交给 [`quit_if_idle`]，
-/// 正在后台保存的密码会先存完。
-#[cfg(target_os = "macos")]
+/// 菜单里的“退出”（⌘Q）：关掉所有窗口，其余交给 [`quit_if_idle`]，正在后台保存的密码会先存完。
+/// 主窗口有任务或没写回的修改时会先问用户；其他窗口的任务随窗口关闭而取消。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn request_quit(cx: &mut App) {
     cx.defer(|cx| {
+        let main = cx.default_global::<Dispatcher>().main.clone();
         for w in cx.windows() {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+            let view = main.as_ref().filter(|(h, _)| *h == w).and_then(|(_, v)| v.upgrade());
+            let _ = w.update(cx, |_, window, cx| match view {
+                Some(view) => view.update(cx, |view, cx| view.request_close(window, cx)),
+                None => window.remove_window(),
+            });
         }
         cx.defer(quit_if_idle);
     });
@@ -406,7 +448,7 @@ fn has_or_expects_window(cx: &mut App) -> bool {
         return true;
     }
     let d = cx.default_global::<Dispatcher>();
-    d.flush_scheduled || d.opening > 0
+    d.batch_clock.is_some() || d.opening > 0
 }
 
 /// macOS 不带参数启动时，稍等一下系统的打开请求再决定要不要显示主窗口：
@@ -483,6 +525,7 @@ fn main() {
         settings::AppSettings::init(cx);
         #[cfg(target_os = "macos")]
         shell::menu::init(cx);
+        opened::clean_leftovers();
         let d = cx.default_global::<Dispatcher>();
         d.inbox = Some(inbox);
         d.opened = opened;
@@ -510,8 +553,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_batch, parse_args, parse_deep_link, AskLaunch, Launch, QuickTask};
+    use super::{merge_batch, parse_args, parse_deep_link, AskLaunch, BatchClock, Launch, QuickTask};
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -566,6 +610,21 @@ mod tests {
         );
         assert_eq!(ask_extract, vec![PathBuf::from("y.zip")]);
         assert_eq!(ask_compress, vec![PathBuf::from("d"), PathBuf::from("e")]);
+    }
+
+    #[test]
+    fn batch_waits_for_stragglers_up_to_a_limit() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut clock = BatchClock::new(start);
+        assert_eq!(clock.remaining(start), Some(BatchClock::QUIET));
+        // 后来的请求让等待重新计时。
+        clock.last = ms(300);
+        assert_eq!(clock.remaining(ms(400)), Some(Duration::from_millis(250)));
+        assert_eq!(clock.remaining(ms(650)), None);
+        // 请求一直来也不会无限等下去。
+        clock.last = start + BatchClock::MAX;
+        assert_eq!(clock.remaining(start + BatchClock::MAX), None);
     }
 
     #[test]

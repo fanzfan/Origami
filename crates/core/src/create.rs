@@ -1,6 +1,7 @@
-use crate::Error;
-use crate::dostime;
+use crate::{CancelToken, Error};
+use crate::{dostime, sevenz};
 use super::extract::{CountingReader, Ctx, Progress, Tracker};
+use super::output;
 use anyhow::Context;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
@@ -393,24 +394,78 @@ fn create_inner(
     opts: &CreateOptions,
 ) -> anyhow::Result<String> {
     let files = collect_sources(sources, opts.exclude_junk)?;
+    // 先写到旁边的临时文件，全部成功才换上去：取消、出错时已有的同名归档不受影响，
+    // 目标在源文件夹里、又正被读入时也不会先被截断。
+    let tmp = write_temp(ctx, dest, &files, opts)?;
+    let result = if opts.volume_size > 0 {
+        split_volumes(ctx, tmp, dest, &opts.job_id, opts.volume_size)?
+    } else {
+        output::replace_file(tmp, dest, false)?;
+        dest.to_string_lossy().to_string()
+    };
+    ctx_emit_done(ctx, &opts.job_id);
+    Ok(result)
+}
+
+/// 把 `files` 打包进 `dest` 旁边的临时文件，由调用方决定怎么换到 `dest`。
+pub(crate) fn write_temp(
+    ctx: &Ctx,
+    dest: &Path,
+    files: &[SourceFile],
+    opts: &CreateOptions,
+) -> anyhow::Result<tempfile::TempPath> {
+    let tmp = output::temp_beside(dest)?;
     // 进度按已读入的源文件字节计。
     let total: u64 = files.iter().map(|f| f.size).sum();
     let t = Tracker::new(ctx, &opts.job_id, total);
-    match opts.format.as_str() {
-        "zip" => create_zip(&t, dest, &files, opts)?,
-        "7z" => create_7z(&t, dest, &files, opts)?,
+    let written = match opts.format.as_str() {
+        "zip" => create_zip(&t, &tmp, files, opts),
+        "7z" => create_7z(&t, &tmp, files, opts),
         "tar" | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst" => {
-            create_tar(&t, dest, &files, opts)?
+            create_tar(&t, &tmp, files, opts)
         }
         f => anyhow::bail!("不支持的压缩格式: {f}"),
+    };
+    // 7z 库会把取消信号包成自己的错误，类型和文本都认不出来，按令牌判断。
+    // 写完才收到的取消也算数：还没替换目标文件。
+    if ctx.cancel.is_cancelled() {
+        return Err(Error::Cancelled.into());
+    }
+    written?;
+
+    Ok(tmp)
+}
+
+/// 正在写的归档文件。多线程压缩会先把输入全部读进内存，之后只剩写出，只在读取时检查取消就停不下来，
+/// 所以写入时也检查。
+struct ArchiveOut {
+    file: File,
+    cancel: CancelToken,
+}
+
+impl ArchiveOut {
+    fn create(path: &Path, t: &Tracker) -> std::io::Result<Self> {
+        Ok(Self { file: File::create(path)?, cancel: t.cancel_token() })
+    }
+}
+
+impl Write for ArchiveOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled.into_io());
+        }
+        self.file.write(buf)
     }
 
-    let mut result = dest.to_string_lossy().to_string();
-    if opts.volume_size > 0 {
-        result = split_volumes(ctx, dest, &opts.job_id, opts.volume_size)?;
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
     }
-    ctx_emit_done(ctx, &opts.job_id);
-    Ok(result)
+}
+
+impl Seek for ArchiveOut {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
 }
 
 fn ctx_emit_done(ctx: &Ctx, job_id: &str) {
@@ -530,7 +585,7 @@ fn create_zip_serial(
     files: &[SourceFile],
     opts: &CreateOptions,
 ) -> anyhow::Result<()> {
-    let out = BufWriter::new(File::create(dest)?);
+    let out = BufWriter::new(ArchiveOut::create(dest, t)?);
     let mut w = zip::ZipWriter::new(out);
     for f in files {
         t.check()?;
@@ -588,7 +643,7 @@ fn create_zip_parallel_with_budget(
         }
     }
 
-    let out = BufWriter::new(File::create(dest)?);
+    let out = BufWriter::new(ArchiveOut::create(dest, t)?);
     let mut w = zip::ZipWriter::new(out);
 
     let next = AtomicUsize::new(0);
@@ -970,7 +1025,7 @@ fn create_7z(
     /// 0-9 等级到 zstd 等级的映射。
     const ZSTD_LEVELS: [u32; 10] = [1, 1, 3, 5, 7, 9, 12, 15, 19, 22];
 
-    let mut w = ArchiveWriter::create(dest).context("创建 7z 失败")?;
+    let mut w = ArchiveWriter::new(ArchiveOut::create(dest, t)?).context("创建 7z 失败")?;
     let level = opts.level.clamp(0, 9);
     let threads = worker_threads(opts.threads) as u32;
     let mut methods: Vec<EncoderConfiguration> = Vec::new();
@@ -994,28 +1049,18 @@ fn create_7z(
     methods.push(content);
     w.set_content_methods(methods);
 
-    // `from_path` 在 Unix 上会写权限属性。同一归档里要么所有条目都有属性，要么都没有：
-    // 只有部分条目带属性时，libarchive（macOS 归档实用工具、Windows 资源管理器）会报归档损坏。
-    // 所以目录也用 `from_path`，符号链接手动补上。
     for f in files {
         t.check()?;
+        let entry = sevenz::new_entry(&f.abs, &f.rel, f.is_symlink, file_mode(&f.abs));
         if f.is_dir {
-            let entry = ArchiveEntry::from_path(&f.abs, f.rel.clone());
             w.push_archive_entry::<File>(entry, None)?;
         } else if f.is_symlink {
-            // Store symlink target as file content (7z convention uses attributes; keep simple).
+            // 7z 惯例：内容是链接目标，由属性里的 Unix 模式标明是链接。
             let target = std::fs::read_link(&f.abs)?;
             let data = target.to_string_lossy().into_owned().into_bytes();
-            let mut entry = ArchiveEntry::new_file(&f.rel);
-            if cfg!(unix) {
-                entry.has_windows_attributes = true;
-                // 普通文件 0644，编码方式与 `from_path` 相同。
-                entry.windows_attributes = 0x20 | 0x8000 | (0o100644 << 16);
-            }
             w.push_archive_entry(entry, Some(std::io::Cursor::new(data)))?;
         } else {
             t.set_file(&f.rel);
-            let entry = ArchiveEntry::from_path(&f.abs, f.rel.clone());
             let file = CountingReader::new(File::open(&f.abs)?, t.clone());
             w.push_archive_entry(entry, Some(file))?;
         }
@@ -1032,16 +1077,16 @@ fn create_tar(
     files: &[SourceFile],
     opts: &CreateOptions,
 ) -> anyhow::Result<()> {
-    let out = BufWriter::new(File::create(dest)?);
+    let out = BufWriter::new(ArchiveOut::create(dest, t)?);
     let level = opts.level.clamp(0, 9);
     let threads = worker_threads(opts.threads) as u32;
-    let w: Box<dyn Write> = match opts.format.as_str() {
-        "tar" => Box::new(out),
-        "tar.gz" => Box::new(flate2::write::GzEncoder::new(
+    let w = match opts.format.as_str() {
+        "tar" => TarSink::Plain(out),
+        "tar.gz" => TarSink::Gz(flate2::write::GzEncoder::new(
             out,
             flate2::Compression::new(level),
         )),
-        "tar.bz2" => Box::new(bzip2::write::BzEncoder::new(
+        "tar.bz2" => TarSink::Bz2(bzip2::write::BzEncoder::new(
             out,
             bzip2::Compression::new(level.max(1)),
         )),
@@ -1052,9 +1097,9 @@ fn create_tar(
                     .preset(level)
                     .encoder()
                     .context("初始化多线程 xz 失败")?;
-                Box::new(liblzma::write::XzEncoder::new_stream(out, stream))
+                TarSink::Xz(liblzma::write::XzEncoder::new_stream(out, stream))
             } else {
-                Box::new(liblzma::write::XzEncoder::new(out, level))
+                TarSink::Xz(liblzma::write::XzEncoder::new(out, level))
             }
         }
         "tar.zst" => {
@@ -1062,7 +1107,7 @@ fn create_tar(
             if threads > 1 {
                 let _ = enc.multithread(threads);
             }
-            Box::new(enc.auto_finish())
+            TarSink::Zst(enc)
         }
         _ => unreachable!(),
     };
@@ -1077,16 +1122,64 @@ fn create_tar(
             tar.append_path_with_name(&f.abs, &f.rel)?;
         } else {
             t.set_file(&f.rel);
-            let meta = std::fs::metadata(&f.abs)?;
+            let file = File::open(&f.abs).with_context(|| format!("无法读取 {}", f.abs.display()))?;
+            let meta = file.metadata()?;
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&meta);
-            let r = CountingReader::new(BufReader::new(File::open(&f.abs)?), t.clone());
-            tar.append_data(&mut header, &f.rel, r)?;
+            // 大小先写进文件头，内容必须正好这么长，否则后面的条目全部错位。变长的（如正在写的
+            // 日志）只取开始时的长度；变短的无法补救，报错。
+            let mut r = CountingReader::new(BufReader::new(file), t.clone()).take(meta.len());
+            tar.append_data(&mut header, &f.rel, &mut r)?;
+            if r.limit() > 0 {
+                anyhow::bail!("“{}”在压缩过程中变小了，请稍后重试", f.abs.display());
+            }
         }
     }
-    let w = tar.into_inner()?;
-    drop(w); // flush encoders
+    tar.into_inner()?.finish().context("写入归档失败")?;
     Ok(())
+}
+
+/// tar 的外层压缩。收尾必须显式调用 [`TarSink::finish`]：各编码器在 drop 时也会写尾部，
+/// 但会吞掉错误，磁盘写满时坏包会被当成成功。
+enum TarSink {
+    Plain(BufWriter<ArchiveOut>),
+    Gz(flate2::write::GzEncoder<BufWriter<ArchiveOut>>),
+    Bz2(bzip2::write::BzEncoder<BufWriter<ArchiveOut>>),
+    Xz(liblzma::write::XzEncoder<BufWriter<ArchiveOut>>),
+    Zst(zstd::stream::write::Encoder<'static, BufWriter<ArchiveOut>>),
+}
+
+impl TarSink {
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Plain(w) => w,
+            Self::Gz(w) => w,
+            Self::Bz2(w) => w,
+            Self::Xz(w) => w,
+            Self::Zst(w) => w,
+        }
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        let mut out = match self {
+            Self::Plain(w) => w,
+            Self::Gz(w) => w.finish()?,
+            Self::Bz2(w) => w.finish()?,
+            Self::Xz(w) => w.finish()?,
+            Self::Zst(w) => w.finish()?,
+        };
+        out.flush()
+    }
+}
+
+impl Write for TarSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writer().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer().flush()
+    }
 }
 
 // ---------------- volume split ----------------
@@ -1115,8 +1208,11 @@ fn remove_stale_parts(dest: &Path, from: u32) {
     }
 }
 
+/// 把写好的 `src` 切成 `dest.001`…。各卷先写成临时文件，全部写完再换上去，
+/// 中途取消或出错时已有的同名分卷不受影响。
 fn split_volumes(
     ctx: &Ctx,
+    src: tempfile::TempPath,
     dest: &Path,
     job_id: &str,
     size: u64,
@@ -1124,58 +1220,72 @@ fn split_volumes(
     if size < MIN_VOLUME_SIZE {
         anyhow::bail!("分卷大小不能小于 {} KB", MIN_VOLUME_SIZE / 1024);
     }
-    let meta = std::fs::metadata(dest)?;
-    if meta.len() <= size {
+    let total = std::fs::metadata(&src)?.len();
+    if total <= size {
         // 单卷装得下就不分卷；但仍要清掉可能残留的旧分卷。
+        output::replace_file(src, dest, false)?;
         remove_stale_parts(dest, 1);
         return Ok(dest.to_string_lossy().to_string());
     }
-    let t = Tracker::new(ctx, job_id, meta.len());
-    let mut input = BufReader::new(File::open(dest)?);
-    let mut idx = 1u32;
-    let mut first = String::new();
-    let res = (|| -> anyhow::Result<()> {
-        loop {
-            t.check()?;
-            let part = part_path(dest, idx);
-            let part_str = part.to_string_lossy().to_string();
-            t.set_file(&part_str);
-            let mut out = BufWriter::new(File::create(&part)?);
-            let mut remaining = size;
-            let mut buf = [0u8; 64 * 1024];
-            let mut wrote = 0u64;
-            while remaining > 0 {
-                let want = remaining.min(buf.len() as u64) as usize;
-                let n = input.read(&mut buf[..want])?;
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&buf[..n])?;
-                remaining -= n as u64;
-                wrote += n as u64;
-                t.add(n as u64)?;
-            }
-            out.flush()?;
-            if idx == 1 {
-                first = part_str;
-            }
-            if wrote < size {
-                if wrote == 0 {
-                    let _ = std::fs::remove_file(&part);
-                    idx -= 1;
-                }
-                break;
-            }
-            idx += 1;
+    let t = Tracker::new(ctx, job_id, total);
+    let mut input = BufReader::new(File::open(&src)?);
+    let mut parts = Vec::new();
+    let mut remaining = total;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        t.set_file(&part_path(dest, parts.len() as u32 + 1).to_string_lossy());
+        let part = output::temp_beside(dest)?;
+        let mut out = BufWriter::new(File::create(&part)?);
+        let mut left = size.min(remaining);
+        remaining -= left;
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            input.read_exact(&mut buf[..want])?;
+            out.write_all(&buf[..want])?;
+            left -= want as u64;
+            t.add(want as u64)?;
         }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        // 取消/出错：把这次已经写出的分卷清干净，不留半成品。
-        remove_stale_parts(dest, 1);
-        return Err(e);
+        out.flush()?;
+        parts.push(part);
     }
-    remove_stale_parts(dest, idx + 1);
-    std::fs::remove_file(dest)?;
-    Ok(first)
+    let count = parts.len() as u32;
+    for (part, idx) in parts.into_iter().zip(1..) {
+        output::replace_file(part, &part_path(dest, idx), false)?;
+    }
+    remove_stale_parts(dest, count + 1);
+    Ok(part_path(dest, 1).to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    /// 输入已经全部读完、只剩写出时，取消仍然有效。
+    #[test]
+    fn cancel_stops_writing() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let cancel = CancelToken::new();
+        let mut w = ArchiveOut { file: tmp.reopen().unwrap(), cancel: cancel.clone() };
+        w.write_all(b"a").unwrap();
+        cancel.cancel();
+        let e = Error::classify(w.write_all(b"b").unwrap_err().into());
+        assert!(e.is_cancelled());
+    }
+
+    /// 收尾时写不进去必须报错：这里用只读句柄代替写满的磁盘。
+    #[test]
+    fn finish_reports_write_errors() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let out = || BufWriter::new(ArchiveOut { file: File::open(tmp.path()).unwrap(), cancel: CancelToken::new() });
+        for (name, mut sink) in [
+            ("tar", TarSink::Plain(out())),
+            ("gz", TarSink::Gz(flate2::write::GzEncoder::new(out(), flate2::Compression::new(6)))),
+            ("bz2", TarSink::Bz2(bzip2::write::BzEncoder::new(out(), bzip2::Compression::new(6)))),
+            ("xz", TarSink::Xz(liblzma::write::XzEncoder::new(out(), 6))),
+            ("zst", TarSink::Zst(zstd::stream::write::Encoder::new(out(), 3).unwrap())),
+        ] {
+            sink.write_all(b"data").unwrap();
+            assert!(sink.finish().is_err(), "{name}");
+        }
+    }
 }

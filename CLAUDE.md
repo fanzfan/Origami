@@ -39,7 +39,7 @@ Packaging:
 `main.rs` parses argv (`parse_args`) into `Launch`:
 
 - `Main`: bare paths. A single archive opens; anything else goes to the create dialog.
-- `Quick`: `--compress=<zip|7z|…>`, `--extract=<smart|here|folder>`. Runs in the `mini.rs` progress window without opening the main window; password-protected archives are handed to the main window at the end.
+- `Quick`: `--compress=<zip|7z|…>`, `--extract=<smart|here|folder>`. Runs in the `mini.rs` progress window without opening the main window; archives that no saved password opens are set aside and prompted for one by one in the same window at the end.
 - `Ask`: `--compress=ask`, `--extract=ask`. Runs in the standalone `ask.rs` window.
 
 `origami://create|extract?format=…&mode=…&p=<base64url path>` deep links map to the same flags. On macOS, file opens and deep links (Finder Quick Actions from `platform/services.rs`, the FinderSync extension) arrive as URLs through `open_urls.rs`, which converts them to equivalent arguments. On Windows, the classic menu (`platform/winmenu.rs`) and the Win11 `IExplorerCommand` DLL (`windows-extension/`) only launch `Origami.exe` with these flags. `instance.rs` forwards a second process's arguments to the running one.
@@ -48,7 +48,7 @@ Packaging:
 
 - Views (`src/views/`) only display and select; they emit `AppAction` (`model.rs`), and `main_window.rs` calls the engine and handles progress and password retries.
 - `jobs::spawn` runs long engine operations on their own thread. The progress sink writes a shared `Snapshot` that the UI polls; `Job::cancel` trips the `CancelToken`.
-- Engine entry points return `origami_core::Error` (`PasswordRequired`, `Cancelled`, `MissingVolumes`, `SpannedZipUnsupported`, `SplitArchiveReadonly`, `Other(anyhow::Error)`), which `JobError::from_engine` turns into a cloneable form. Each variant's `Display` is a token (`PASSWORD_REQUIRED`, `CANCELLED`, `MISSING_VOLUMES: …`, …) that `i18n::explain_error` translates. Inside the engine, code stays on `anyhow` and raises the typed variant (`return Err(Error::Cancelled.into())`, or `Error::Cancelled.into_io()` inside `Read`/`Write`); `Error::classify` at the public boundary recognizes `PasswordRequired` and `Cancelled` anywhere in the chain. The other typed variants come back as themselves only when they are the outermost error, so don't add context to an error a caller needs to match on.
+- Engine entry points return `origami_core::Error` (`PasswordRequired`, `Cancelled`, `MissingVolumes`, `SpannedZipUnsupported`, `SplitArchiveReadonly`, `UnsafeLinks`, `Other(anyhow::Error)`), which `JobError::from_engine` turns into a cloneable form. Each variant's `Display` is a token (`PASSWORD_REQUIRED`, `CANCELLED`, `MISSING_VOLUMES: …`, …) that `i18n::explain_error` translates. Inside the engine, code stays on `anyhow` and raises the typed variant (`return Err(Error::Cancelled.into())`, or `Error::Cancelled.into_io()` inside `Read`/`Write`); `Error::classify` at the public boundary recognizes `PasswordRequired` and `Cancelled` anywhere in the chain. The other typed variants come back as themselves only when they are the outermost error, so don't add context to an error a caller needs to match on.
 - Passwords: list/extract take an explicit `password` plus `LazyPasswords`, which reads the credential store only after the explicit password fails, so opening an archive doesn't trigger a Keychain prompt.
 
 ### Archive engine (`crates/core/`)

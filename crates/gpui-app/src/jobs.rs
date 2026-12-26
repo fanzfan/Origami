@@ -7,9 +7,12 @@
 //! 另外集中放引擎调用的默认参数（与 Tauri 版 `lib.rs` 的命令保持一致）：回退密码
 //! 统一用 [`lazy_passwords`] 惰性读取系统凭据库，只有显式密码失败时才会读。
 
+use origami_core::extract::{Conflict, ConflictAction, ConflictReply, OnConflict};
 use origami_core::{CancelToken, Ctx, LazyPasswords, Progress};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// 引擎错误在界面侧的分类。`origami_core::Error` 不可克隆，这里转成可克隆的形状。
 #[derive(Clone, Debug)]
@@ -112,6 +115,7 @@ pub struct Job {
     pub subject: String,
     state: Arc<Mutex<Snapshot>>,
     cancel: CancelToken,
+    question: Arc<Question>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +135,57 @@ impl Job {
     pub fn is_cancelling(&self) -> bool {
         self.cancel.is_cancelled()
     }
+
+    /// 任务正在等用户决定的重名文件；每次询问只取到一次，取到后必须调用 [`Job::answer`]。
+    pub fn take_question(&self) -> Option<Conflict> {
+        self.question.state.lock().ok()?.asked.take()
+    }
+
+    /// 回答询问；None 表示取消整个任务。
+    pub fn answer(&self, reply: Option<ConflictReply>) {
+        if let Ok(mut s) = self.question.state.lock() {
+            s.reply = Some(reply);
+            self.question.ready.notify_all();
+        }
+    }
+}
+
+/// 任务线程与界面之间的一问一答。
+#[derive(Default)]
+struct Question {
+    state: Mutex<QuestionState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct QuestionState {
+    asked: Option<Conflict>,
+    reply: Option<Option<ConflictReply>>,
+}
+
+impl Question {
+    /// 在任务线程上阻塞，直到用户回答或任务被取消。
+    fn ask(&self, conflict: &Conflict, cancel: &CancelToken) -> Option<ConflictReply> {
+        let mut s = self.state.lock().ok()?;
+        *s = QuestionState { asked: Some(conflict.clone()), reply: None };
+        loop {
+            if let Some(reply) = s.reply.take() {
+                return reply;
+            }
+            if cancel.is_cancelled() {
+                s.asked = None;
+                return None;
+            }
+            s = self.ready.wait_timeout(s, Duration::from_millis(100)).ok()?.0;
+        }
+    }
+}
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// 是否还有任务线程没结束。退出进程前要等它们清理完临时文件（见 `main.rs` 的 `quit_if_idle`）。
+pub fn any_running() -> bool {
+    RUNNING.load(Ordering::SeqCst) > 0
 }
 
 /// 在新线程上运行 `work`，立即返回句柄。
@@ -139,8 +194,26 @@ pub fn spawn(
     subject: String,
     work: impl FnOnce(&Ctx) -> origami_core::Result<String> + Send + 'static,
 ) -> Job {
-    let state = Arc::new(Mutex::new(Snapshot::default()));
+    spawn_asking(kind, subject, move |ctx, _| work(ctx))
+}
+
+/// 同 [`spawn`]，另给 `work` 一个“遇到重名就问用户”的策略；界面要轮询
+/// [`Job::take_question`] 并回答。
+pub fn spawn_asking(
+    kind: JobKind,
+    subject: String,
+    work: impl FnOnce(&Ctx, OnConflict) -> origami_core::Result<String> + Send + 'static,
+) -> Job {
+    /// 线程结束（包括 panic）时把计数减回去。
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let question = Arc::new(Question::default());
     let cancel = CancelToken::new();
+    let state = Arc::new(Mutex::new(Snapshot::default()));
     let sink_state = state.clone();
     let sink = move |p: &Progress| {
         if let Ok(mut s) = sink_state.lock() {
@@ -154,16 +227,23 @@ pub fn spawn(
     };
     let ctx = Ctx::new(Arc::new(sink), cancel.clone());
     let done_state = state.clone();
+    let policy = {
+        let (question, cancel) = (question.clone(), cancel.clone());
+        OnConflict::Ask(Arc::new(move |c| question.ask(c, &cancel)))
+    };
+    RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = Running;
     std::thread::Builder::new()
         .name("origami-job".into())
         .spawn(move || {
-            let r = work(&ctx).map_err(JobError::from_engine);
+            let _running = running;
+            let r = work(&ctx, policy).map_err(JobError::from_engine);
             if let Ok(mut s) = done_state.lock() {
                 s.result = Some(r);
             }
         })
         .expect("无法创建任务线程");
-    Job { kind, subject, state, cancel }
+    Job { kind, subject, state, cancel, question }
 }
 
 // ---------------- 引擎调用的默认参数（与 Tauri 版保持一致） ----------------
@@ -178,6 +258,7 @@ pub fn extract_opts(password: Option<String>, entries: Vec<String>, smart: bool)
     extract_opts_with(password, "auto", entries, smart)
 }
 
+/// 默认覆盖同名文件，只适合解到自己的临时目录；解到用户的文件夹时要另设 `on_conflict`。
 pub fn extract_opts_with(
     password: Option<String>,
     encoding: &str,
@@ -191,6 +272,7 @@ pub fn extract_opts_with(
         encoding: encoding.into(),
         entries,
         smart,
+        on_conflict: OnConflict::Always(ConflictAction::Overwrite),
     }
 }
 
@@ -202,6 +284,23 @@ pub fn list_opts(password: Option<String>) -> origami_core::list::ListOptions {
 
 pub fn list_opts_with(password: Option<String>, encoding: &str) -> origami_core::list::ListOptions {
     origami_core::list::ListOptions { password, encoding: encoding.into(), fallback_passwords: lazy_passwords() }
+}
+
+/// 编辑归档：先用 `password`，不行再依次试已保存的密码（引擎的编辑函数不自带回退）。
+pub fn edit_with_passwords(
+    password: Option<String>,
+    mut edit: impl FnMut(Option<String>) -> origami_core::Result<()>,
+) -> origami_core::Result<String> {
+    let mut result = edit(password);
+    if matches!(result, Err(origami_core::Error::PasswordRequired)) {
+        for p in crate::platform::passwords::candidates() {
+            result = edit(Some(p));
+            if !matches!(result, Err(origami_core::Error::PasswordRequired)) {
+                break;
+            }
+        }
+    }
+    result.map(|_| String::new())
 }
 
 pub fn edit_opts(password: Option<String>, encoding: &str) -> origami_core::edit::EditOptions {
@@ -265,13 +364,13 @@ pub fn default_create_dest(sources: &[PathBuf], ext: &str) -> Option<PathBuf> {
     Some(dest)
 }
 
-/// 创建归档（默认参数）；失败时删除写了一半的目标文件（同 Tauri 版）。
+/// 创建归档（默认参数）。
 #[allow(dead_code)] // 公共辅助，供 ask / dialogs 等模块使用
 pub fn run_create(ctx: &Ctx, dest: &Path, sources: &[PathBuf], format: &str) -> origami_core::Result<String> {
     run_create_with(ctx, dest, sources, &create_opts(format))
 }
 
-/// 按给定参数创建归档；失败时删除写了一半的目标文件。
+/// 按给定参数创建归档。引擎写完整才替换目标，失败时已有的同名文件不受影响。
 pub fn run_create_with(
     ctx: &Ctx,
     dest: &Path,
@@ -279,11 +378,7 @@ pub fn run_create_with(
     opts: &origami_core::create::CreateOptions,
 ) -> origami_core::Result<String> {
     let srcs: Vec<String> = sources.iter().map(|p| p.to_string_lossy().to_string()).collect();
-    let r = origami_core::create::create(ctx, dest, &srcs, opts);
-    if r.is_err() {
-        let _ = std::fs::remove_file(dest);
-    }
-    r
+    origami_core::create::create(ctx, dest, &srcs, opts)
 }
 
 /// 归档格式对应的扩展名（命令行 `--compress=<fmt>` 用）。
@@ -362,6 +457,51 @@ pub fn is_editable_format(format: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..500 {
+            if let Some(v) = f() {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("等待超时");
+    }
+
+    /// 解压遇到重名时停下等回答；取消任务也能让它从等待中退出，且不动已有文件。
+    #[test]
+    fn conflict_question_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.txt");
+        std::fs::write(&src, "new").unwrap();
+        let zip = tmp.path().join("t.zip");
+        run_create_with(&Ctx::silent(), &zip, &[src], &create_opts("zip")).unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.txt"), "old").unwrap();
+        let start = || {
+            let (zip, out) = (zip.clone(), out.clone());
+            spawn_asking(JobKind::Extract, String::new(), move |ctx, ask| {
+                let mut opts = extract_opts(None, Vec::new(), false);
+                opts.on_conflict = ask;
+                origami_core::extract::extract(ctx, &zip, &out, &opts)
+            })
+        };
+
+        let job = start();
+        assert_eq!(wait(|| job.take_question()).path, out.join("a.txt"));
+        assert!(job.take_question().is_none(), "同一次询问只取到一次");
+        assert!(any_running() && job.snapshot().result.is_none());
+        job.cancel();
+        assert!(matches!(wait(|| job.snapshot().result), Err(JobError::Cancelled)));
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+
+        let job = start();
+        wait(|| job.take_question());
+        job.answer(Some(ConflictReply { action: ConflictAction::Overwrite, apply_to_all: false }));
+        assert!(wait(|| job.snapshot().result).is_ok());
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "new");
+    }
 
     #[test]
     fn archive_names() {

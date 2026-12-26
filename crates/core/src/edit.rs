@@ -1,8 +1,9 @@
 use crate::Error;
 use super::create::{self, CreateOptions, SourceFile};
 use super::extract::{self, selected, Ctx, ExtractOptions, Tracker};
-use super::{detect_format, sanitize_rel_path, Format};
+use super::{detect_format, output, sanitize_rel_path, Format};
 use crate::encoding::decode_name;
+use crate::passwords::find_zip_key;
 use crate::zipraw;
 use anyhow::Context;
 use std::collections::HashMap;
@@ -111,7 +112,6 @@ fn edit_zip(
     add: &[SourceFile],
     opts: &EditOptions,
 ) -> anyhow::Result<()> {
-    let parent = archive_path.parent().unwrap_or(Path::new("."));
     let mut ar = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))
         .context("打开 ZIP 失败")?;
 
@@ -147,15 +147,17 @@ fn edit_zip(
         keep.push((name, e));
     }
 
+    // 往加密包里加文件而不加密，会让用户误以为新文件也受保护；密码不对则同一个包里混用两个密码。
+    if !add.is_empty() {
+        check_zip_password(ctx, archive_path, opts)?;
+    }
+
     let total: u64 = keep.iter().map(|(_, e)| e.compressed_size).sum::<u64>()
         + add.iter().map(|f| f.size).sum::<u64>();
     let t = Tracker::new(ctx, &opts.job_id, total);
 
-    let tmp = tempfile::Builder::new()
-        .prefix(".origami-edit-")
-        .suffix(".zip")
-        .tempfile_in(parent)?;
-    let mut w = BufWriter::new(tmp.reopen()?);
+    let tmp = output::temp_beside(archive_path)?;
+    let mut w = BufWriter::new(File::options().read(true).write(true).open(&tmp)?);
 
     // 自解压包的可执行部分。
     src.seek(SeekFrom::Start(0))?;
@@ -206,13 +208,22 @@ fn edit_zip(
     w.flush()?;
     drop(w);
 
-    tmp.persist(archive_path)
-        .map_err(|e| anyhow::anyhow!("替换原文件失败: {}", e.error))?;
+    output::replace_file(tmp, archive_path, true)?;
     t.done();
     Ok(())
 }
 
-/// 7Z / TAR 系：解包到临时目录 → 增删 → 重新打包 → 原子替换。
+/// 归档含加密条目时，要求给出能解开它们的密码，否则返回 [`Error::PasswordRequired`]。
+fn check_zip_password(ctx: &Ctx, archive_path: &Path, opts: &EditOptions) -> anyhow::Result<()> {
+    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let all = 0..zip.len();
+    let candidate = opts.password.as_deref().into_iter();
+    // 不设读取上限：密码若只是碰巧通过，新旧内容就会用上两个密码。
+    find_zip_key(&mut zip, all, candidate, u64::MAX, &ctx.cancel)?;
+    Ok(())
+}
+
+/// 7Z / TAR 系：解包到临时目录 → 增删 → 在原归档旁边重新打包 → 原子替换。
 fn edit_rebuild(
     ctx: &Ctx,
     archive_path: &Path,
@@ -232,22 +243,30 @@ fn edit_rebuild(
         encoding: opts.encoding.clone(),
         entries: Vec::new(),
         smart: false,
+        on_conflict: extract::OnConflict::Always(extract::ConflictAction::Overwrite),
     };
-    extract::extract(ctx, archive_path, &content, &eopts)?;
+    extract::extract_strict(ctx, archive_path, &content, &eopts)?;
 
     for entry in remove {
         let Some(rel) = sanitize_rel_path(entry) else { continue };
-        let p = content.join(rel);
-        if p.is_dir() {
+        let p = content.join(&rel);
+        refuse_link_parent(&content, &rel)?;
+        if p.is_dir() && !p.is_symlink() {
             std::fs::remove_dir_all(&p)?;
         } else if p.exists() || p.is_symlink() {
-            std::fs::remove_file(&p)?;
+            // Windows 上指向目录的链接要用 remove_dir。
+            std::fs::remove_file(&p).or_else(|e| std::fs::remove_dir(&p).map_err(|_| e))?;
         }
     }
 
     for f in add {
         let Some(rel) = sanitize_rel_path(&f.rel) else { continue };
-        let dst = content.join(rel);
+        let dst = content.join(&rel);
+        refuse_link_parent(&content, &rel)?;
+        // 复制会写进链接指向的文件，先去掉同名的旧链接。
+        if dst.is_symlink() {
+            std::fs::remove_file(&dst).or_else(|e| std::fs::remove_dir(&dst).map_err(|_| e))?;
+        }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -273,11 +292,6 @@ fn edit_rebuild(
         roots.push(e?.path().to_string_lossy().to_string());
     }
 
-    let ext = archive_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("tmp");
-    let out = work.path().join(format!("out.{ext}"));
     let copts = CreateOptions {
         job_id: opts.job_id.clone(),
         format: format_str(format).into(),
@@ -288,11 +302,21 @@ fn edit_rebuild(
         volume_size: 0,
         exclude_junk: false,
     };
-    create::create(ctx, &out, &roots, &copts)?;
+    // 临时文件与原归档同目录，替换只是改名：中途失败时原归档保持原样。
+    let files = create::collect_sources(&roots, false)?;
+    let tmp = create::write_temp(ctx, archive_path, &files, &copts)?;
+    output::replace_file(tmp, archive_path, true)
+}
 
-    // 跨设备时 rename 会失败，退回 copy + remove。
-    if std::fs::rename(&out, archive_path).is_err() {
-        std::fs::copy(&out, archive_path).context("替换原文件失败")?;
+/// 解包出来的内容里可能有指向外面的目录链接，增删时不能经由它动到用户的文件。
+fn refuse_link_parent(content: &Path, rel: &Path) -> anyhow::Result<()> {
+    let through_link = rel
+        .ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| content.join(a).is_symlink());
+    if through_link {
+        anyhow::bail!("“{}”位于一个链接之内，无法修改", rel.display());
     }
     Ok(())
 }

@@ -25,6 +25,9 @@ pub enum Error {
     /// 分卷归档不支持增删条目。
     #[error("SPLIT_ARCHIVE_READONLY")]
     SplitArchiveReadonly,
+    /// 解压已完成，但这些符号链接指向目标文件夹之外，没有创建。
+    #[error("UNSAFE_LINKS: {}", .0.join(", "))]
+    UnsafeLinks(Vec<String>),
     /// 其他错误，保留完整的上下文链（`{:#}` 输出整条链）。
     #[error(transparent)]
     Other(anyhow::Error),

@@ -7,11 +7,12 @@
 - `crates/core/`（`origami-core`）：归档引擎，格式检测、列表、解压、创建、编辑、预览及分卷处理；不依赖任何 UI 框架。`crates/core/tests/` 存放引擎集成测试。
 - `crates/gpui-app/`（`origami-gpui`）：应用本体，也是 Cargo 工作区的根（引擎是其成员，共用 `Cargo.lock` 和 `target/`）。说明见其 `README.md`，PR 的 Windows 检查在 `.github/workflows/gpui-windows.yml`。
   - `src/main.rs`：命令行解析与启动；`src/main_window.rs`：主窗口；`src/mini.rs`：快捷任务进度窗；`src/ask.rs`：需要配置的任务窗口；`src/instance.rs`：单实例转发；`src/open_urls.rs`：macOS 打开请求与深链。
+  - `src/opened.rs`：外部程序打开的包内文件的临时副本。
   - `src/jobs.rs`：引擎调用的默认参数、进度和错误适配；`src/settings.rs`：设置持久化；`src/i18n.rs` 与 `locales/`：文案。
   - `src/views/`、`src/dialogs/`、`src/shell/`：各视图、对话框和主窗口外壳部件。
   - `src/platform/`：文件关联、右键菜单、认证、凭据及窗口效果；`mod.rs` 对外只暴露统一门面。
   - `icons/`：应用与文件类型图标及其生成脚本；`macos/`、`windows/`：打包脚本。
-- `crates/unrar-patched/`：`unrar` 0.5.8 加一处越界读修复，用 `[patch.crates-io]` 引用；原因和移除条件见其 `README.md`。
+- `crates/unrar-patched/`：`unrar` 0.5.8 加越界读修复和逐块回调，用 `[patch.crates-io]` 引用；原因和移除条件见其 `README.md`。
 - `finder-extension/`：macOS FinderSync 扩展；`windows-extension/`：Windows 11 顶层右键菜单及稀疏包，操作前阅读其 `README.md`。
 
 ## 开发与验证
@@ -38,8 +39,11 @@ cargo test --locked -p origami-core      # 只测引擎，不编译 GPUI
 - 引擎错误使用 `origami_core::Error` 枚举，各变体的显示文本即 `PASSWORD_REQUIRED`、`CANCELLED` 等错误标记，界面依赖它们选择交互流程；新增需要界面分流的情况时，加变体而不是拼字符串。
 - 格式识别遵循内容优先于扩展名的逻辑，保留分卷检测和文件名编码处理。解压路径必须经过 `sanitize_rel_path`；写入归档条目名使用 `/` 分隔符，避免 Windows 路径产生反斜杠条目。
 - ZIP / RAR 的 DOS 时间是本地时间，换算统一走 `crates/core/src/dostime.rs`：ZIP 读取优先用 UT（0x5455）扩展字段，写入时 DOS 本地时间与 UT 都写。引擎内不要用 `time` 读本地时区，它在多线程进程里会失败。`zip` 的 `raw_copy_file` 会重建条目头，丢弃未识别的扩展字段。
-- 写 7z 时，同一归档的条目要么都带属性，要么都不带；混用会让 libarchive（macOS 归档实用工具、Windows 资源管理器）报归档损坏。
-- 单文件“用默认程序打开”先解压到 `paths::cache_dir()` 下的 `open/`，再交给系统默认程序。
+- 写 7z 条目统一用 `sevenz::new_entry`：同一归档的条目，时间、属性等每种可选字段要么都带，要么都不带；混用会让 libarchive（macOS 归档实用工具、Windows 资源管理器）报归档损坏。
+- 解压写文件统一走 `crates/core/src/output.rs`：先写临时文件再改名，按 `ExtractOptions::on_conflict` 处理重名，拒绝经链接写到目标目录之外（跳过的链接以 `Error::UnsafeLinks` 报告），并传递“来自网络”标记。创建和编辑归档同样先写临时文件再替换；不要在失败时删除目标文件。
+- 解压到用户文件夹时用 `jobs::spawn_asking` 给的策略询问重名，轮询处必须取 `Job::take_question` 并回答；直接覆盖只用于自己的临时目录。
+- 单文件“用默认程序打开”由 `src/opened.rs` 管理：解压到 `paths::cache_dir()` 下的 `open/`，再交给系统默认程序；发现修改后询问是否写回，主窗口关闭或下次启动时清理。
+- 覆盖、删除、放弃修改等不可撤销的操作先用 `dialogs/confirm.rs` 确认；窗口关闭经 `should_close`，任务取消并清理完才关。
 
 ## 密码与系统认证
 
@@ -47,6 +51,7 @@ cargo test --locked -p origami-core      # 只测引擎，不编译 GPUI
 - 全部明文存在同一个凭据项里。读取失败（如 macOS 上用户拒绝钥匙串授权）必须报错并中止写入，只有“条目不存在”才算空，否则会抹掉整个密码库。服务名、凭据项和索引格式沿用 0.2.x，改动会让用户升级后丢失已存密码。
 - 展示明文前调用 `platform::auth`：认证不可用时允许继续；失败或用户取消时不展示；认证机制异常时保留合理回退，避免把用户锁在功能之外。
 - 保留 `LazyPasswords` 的延迟读取行为：先尝试显式密码，失败后才读取凭据库，避免打开普通归档时触发钥匙串提示。
+- 文件头能打开不代表密码正确：7z 可以只加密内容，ZipCrypto 的校验只有 1 字节，RAR4 没有校验值。读取 7z 统一走 `crates/core/src/sevenz.rs`，ZIP 与 RAR 的判断用 `passwords.rs` 的 `find_zip_key`、`RarPasswordCheck`；内容解不开时报 `Error::PasswordRequired`。
 
 ## 跨平台交付
 

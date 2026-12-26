@@ -9,10 +9,11 @@
 //! 取消输入则跳过该归档。
 
 
+use crate::dialogs::conflict;
 use crate::dialogs::create::{CreateChoice, CreateForm, CreateFormEvent};
 use crate::dialogs::extract::ui;
 use crate::dialogs::extract::{ExtractForm, ExtractFormEvent};
-use crate::dialogs::password_prompt;
+use crate::dialogs::password_prompt::{self, PromptAnswer};
 use crate::i18n::{explain_error, tr, tr_with};
 use crate::icons::UiIcon;
 use crate::jobs::{self, Job, JobError, JobKind};
@@ -22,6 +23,7 @@ use crate::style::{ControlShape, DragsWindow};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::Disableable;
 use gpui_kit::*;
+use origami_core::extract::Conflict;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,6 +51,8 @@ enum Layout {
     Progress,
     /// 进度视图上叠着输入密码框：进度窗太矮，放不下对话框。
     Password,
+    /// 进度视图上叠着重名询问。
+    Conflict,
     /// 任务失败：错误说明可能有好几行，进度窗的高度放不下。
     Error,
 }
@@ -60,7 +64,8 @@ impl Layout {
             // 比 Tauri 版高一点：这里的行高取整后内容多出几像素，720 会让滚动条常驻。
             Layout::Create => (520., 732.),
             Layout::Progress => (480., 190.),
-            Layout::Password => (480., 360.),
+            Layout::Password => (480., 440.),
+            Layout::Conflict => (520., 430.),
             Layout::Error => (480., 300.),
         }
     }
@@ -72,7 +77,7 @@ struct ExtractArgs {
     path: PathBuf,
     dest: PathBuf,
     smart: bool,
-    password: Option<String>,
+    password: Option<PromptAnswer>,
 }
 
 struct Running {
@@ -215,15 +220,16 @@ impl AskWindow {
 
     fn start_extract(&mut self, args: ExtractArgs, window: &mut Window, cx: &mut Context<Self>) {
         let a = args.clone();
-        let job = jobs::spawn(JobKind::Extract, ui::file_name(&args.path), move |ctx| {
+        let job = jobs::spawn_asking(JobKind::Extract, ui::file_name(&args.path), move |ctx, on_conflict| {
             let opts = origami_core::extract::ExtractOptions {
                 job_id: "gpui-ask".into(),
-                password: a.password.clone(),
+                password: a.password.as_ref().map(|p| p.password.clone()),
                 // 显式密码失败后才读凭据库（同 Tauri 版 LazyPasswords）。
                 fallback_passwords: origami_core::LazyPasswords::new(crate::platform::passwords::candidates),
                 encoding: "auto".into(),
                 entries: Vec::new(),
                 smart: a.smart,
+                on_conflict,
             };
             origami_core::extract::extract(ctx, &a.path, &a.dest, &opts)
         });
@@ -244,12 +250,7 @@ impl AskWindow {
                 exclude_junk,
             };
             let srcs: Vec<String> = sources.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            let r = origami_core::create::create(ctx, &choice.dest, &srcs, &opts);
-            if r.is_err() {
-                // 失败时删除写了一半的目标文件（同 Tauri 版）。
-                let _ = std::fs::remove_file(&choice.dest);
-            }
-            r
+            origami_core::create::create(ctx, &choice.dest, &srcs, &opts)
         });
         self.run(JobKind::Compress, job, None, window, cx);
     }
@@ -264,19 +265,54 @@ impl AskWindow {
             cx.background_executor().timer(Duration::from_millis(80)).await;
             let result = job.snapshot().result;
             let finished = result.is_some();
+            let question = job.take_question();
             let alive = this
                 .update_in(cx, |this, window, cx| {
+                    if let Some(conflict) = question {
+                        this.ask_conflict(conflict, job.clone(), window, cx);
+                    }
                     if let Some(r) = result {
                         this.finish(r, window, cx);
                     }
                     cx.notify();
                 })
                 .is_ok();
+            if !alive {
+                // 窗口没了，没有人能看到进度或回答询问。
+                job.cancel();
+            }
             if finished || !alive {
                 break;
             }
         })
         .detach();
+    }
+
+    /// 解压遇到同名文件：放大窗口显示询问，回答后恢复。
+    fn ask_conflict(&mut self, conflict: Conflict, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_layout(Layout::Conflict, window, cx);
+        let this = cx.entity().downgrade();
+        conflict::open(
+            conflict,
+            move |reply, window, cx| {
+                job.answer(reply);
+                let _ = this.update(cx, |this, cx| this.set_layout(Layout::Progress, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 窗口能否立即关闭；任务进行中先取消，等引擎清掉写了一半的文件再关。
+    pub fn should_close(&mut self) -> bool {
+        self.queue.clear();
+        match &self.stage {
+            Stage::Running(Running { job: Some(job), .. }) => {
+                job.cancel();
+                false
+            }
+            _ => true,
+        }
     }
 
     fn finish(&mut self, r: Result<String, JobError>, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,7 +324,7 @@ impl AskWindow {
             Ok(out) => {
                 if let Some(args) = &extract {
                     if let Some(pw) = &args.password {
-                        crate::platform::passwords::save_in_background(pw.clone(), true);
+                        crate::platform::passwords::used_in_background(pw.password.clone(), pw.save);
                     }
                     if AppSettings::get(cx).open_after_extract {
                         let out = if out.is_empty() { args.dest.clone() } else { PathBuf::from(out) };
@@ -306,10 +342,11 @@ impl AskWindow {
                 let this = cx.entity().downgrade();
                 password_prompt::open_with(
                     wrong,
-                    move |pw, window, cx| {
-                        let _ = this.update(cx, |this, cx| match pw {
-                            Some(pw) => {
-                                let args = ExtractArgs { password: Some(pw), ..args.clone() };
+                    Some(ui::file_name(&args.path)),
+                    move |answer, window, cx| {
+                        let _ = this.update(cx, |this, cx| match answer {
+                            Some(answer) => {
+                                let args = ExtractArgs { password: Some(answer), ..args.clone() };
                                 this.start_extract(args, window, cx);
                             }
                             None => this.advance(window, cx),
@@ -443,7 +480,10 @@ pub fn open_ask_window(task: AskTask, cx: &mut App) {
         crate::platform::hide_native_titlebar(window);
         // 铺满整窗的卡片：描边染成卡片色并保持圆角（同迷你窗）。
         crate::platform::material::set_border_color(crate::theme::palette(cx).bg_elev, window);
-        cx.new(|cx| AskWindow::new(task, window, cx))
+        let view = cx.new(|cx| AskWindow::new(task, window, cx));
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| weak.update(cx, |v, _| v.should_close()).unwrap_or(true));
+        view
     });
 }
 

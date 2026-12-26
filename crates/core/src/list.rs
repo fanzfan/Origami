@@ -3,6 +3,8 @@ use super::volume;
 use super::{detect_format, inner_name, ArchiveInfo, Entry, Format, VolumeInfo};
 use crate::dostime::{dos_to_unix, zip_mtime};
 use crate::encoding::decode_name;
+use crate::passwords::{attempts, RarPasswordCheck};
+use crate::sevenz;
 use anyhow::Context;
 use std::io::BufReader;
 use std::path::Path;
@@ -84,81 +86,49 @@ pub fn nt_to_unix(nt: u64) -> Option<i64> {
     Some(nt as i64 / 10_000_000 - 11_644_473_600)
 }
 
-/// 用单个密码尝试打开 7z：Ok(Some)=成功，Ok(None)=密码错误（可换下一个），Err=致命错误。
-fn try_list_7z(path: &Path, pw: &Option<String>) -> anyhow::Result<Option<ArchiveInfo>> {
-    use sevenz_rust2::{Archive, Password};
-
-    let password = pw.as_deref().map(Password::from).unwrap_or_else(Password::empty);
-    // 走 volume reader：分卷（foo.7z.001…）会被拼成一条连续流。
-    let mut reader = volume::open_reader(path)?;
-    match Archive::read(&mut reader, &password) {
-        Ok(archive) => {
-            let mut info = empty_info();
-            info.used_password = pw.clone();
-            for f in &archive.files {
-                info.entries.push(Entry {
-                    path: f.name.replace('\\', "/"),
-                    size: f.size,
-                    compressed: f.compressed_size,
-                    is_dir: f.is_directory,
-                    mtime: nt_to_unix(f.last_modified_date.into()),
-                    encrypted: false,
-                    crc: if f.has_crc { Some(f.crc as u32) } else { None },
-                });
-            }
-            // Detect encrypted content blocks.
-            let enc = archive.blocks.iter().any(|b| {
-                b.coders
-                    .iter()
-                    .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::ID_AES256_SHA256)
-            });
-            info.has_encrypted = enc;
-            if enc {
-                for e in &mut info.entries {
-                    if !e.is_dir {
-                        e.encrypted = true;
-                    }
-                }
-            }
-            Ok(Some(info))
-        }
-        Err(e) => {
-            let msg = format!("{e:?}");
-            if msg.contains("Password") || msg.contains("password") || msg.contains("Checksum") {
-                Ok(None)
-            } else {
-                Err(anyhow::anyhow!("打开 7z 失败: {e}"))
-            }
-        }
-    }
-}
-
 fn list_7z(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
-    // 主密码（用户给的 / 无）优先；只有它失败才惰性读取已存密码。
-    if let Some(info) = try_list_7z(path, &opts.password)? {
-        return Ok(info);
+    // 走 volume reader：分卷（foo.7z.001…）会被拼成一条连续流。
+    let mut source = volume::open_reader(path)?;
+    let header = sevenz::read_header(&mut source, &opts.password, &opts.fallback_passwords)?;
+    let archive = header.archive;
+    let mut info = empty_info();
+    info.used_password = header.password.or_else(|| opts.password.clone());
+    for f in &archive.files {
+        info.entries.push(Entry {
+            path: sevenz::entry_name(f),
+            size: f.size,
+            compressed: f.compressed_size,
+            is_dir: f.is_directory,
+            mtime: nt_to_unix(f.last_modified_date.into()),
+            encrypted: false,
+            crc: if f.has_crc { Some(f.crc as u32) } else { None },
+        });
     }
-    for p in opts.fallback_passwords.get() {
-        if let Some(info) = try_list_7z(path, &Some(p.clone()))? {
-            return Ok(info);
+    info.has_encrypted = archive.blocks.iter().any(sevenz::is_encrypted);
+    if info.has_encrypted {
+        for e in &mut info.entries {
+            e.encrypted = !e.is_dir;
         }
     }
-    Err(anyhow::Error::from(Error::PasswordRequired))
+    Ok(info)
 }
 
 /// 用单个密码尝试列出 RAR：Ok(Some)=成功，Ok(None)=密码错误，Err=致命错误。
-fn try_list_rar(path: &Path, pw: &Option<String>) -> anyhow::Result<Option<ArchiveInfo>> {
+fn try_list_rar(path: &Path, pw: Option<&str>) -> anyhow::Result<Option<ArchiveInfo>> {
+    let mut check = RarPasswordCheck::default();
     let result = (|| -> Result<ArchiveInfo, unrar::error::UnrarError> {
         let archive = match pw {
             Some(p) => unrar::Archive::with_password(path, p),
             None => unrar::Archive::new(path),
         };
         let mut open = archive.open_for_listing()?;
+        check.opened(open.has_encrypted_headers());
         let mut info = empty_info();
-        info.used_password = pw.clone();
+        info.used_password = pw.map(String::from);
         loop {
             let Some(cursor) = open.read_header()? else { break };
             let h = cursor.entry();
+            check.entry(h);
             info.entries.push(Entry {
                 path: h.filename.to_string_lossy().replace('\\', "/"),
                 size: h.unpacked_size,
@@ -176,10 +146,9 @@ fn try_list_rar(path: &Path, pw: &Option<String>) -> anyhow::Result<Option<Archi
     match result {
         Ok(info) => Ok(Some(info)),
         Err(e) => {
-            use unrar::error::Code;
             if volume::is_missing_rar_volume(&e) {
                 Err(anyhow::anyhow!("RAR_VOLUME_REQUIRED"))
-            } else if matches!(e.code, Code::MissingPassword | Code::BadPassword) {
+            } else if check.is_wrong_password(&e) {
                 Ok(None)
             } else {
                 Err(anyhow::anyhow!("打开 RAR 失败: {:?}", e.code))
@@ -192,11 +161,8 @@ fn list_rar(path: &Path, opts: &ListOptions) -> anyhow::Result<ArchiveInfo> {
     // unrar 只接受路径：原生分卷给首卷，裸切分先合并成临时文件。
     let native = volume::native_path(path)?;
     let path = native.path();
-    if let Some(info) = try_list_rar(path, &opts.password)? {
-        return Ok(info);
-    }
-    for p in opts.fallback_passwords.get() {
-        if let Some(info) = try_list_rar(path, &Some(p.clone()))? {
+    for p in attempts(&opts.password, &opts.fallback_passwords) {
+        if let Some(info) = try_list_rar(path, p)? {
             return Ok(info);
         }
     }

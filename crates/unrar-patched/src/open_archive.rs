@@ -423,6 +423,55 @@ impl OpenArchive<Process, CursorBeforeFile> {
         self.process_file::<Extract>(None, Some(&dest))
     }
 
+    /// Origami 补丁：同 [`Self::extract_to`]，每解出一块就以字节数调用 `on_data`，
+    /// 返回 false 立即中止（以 [`Code::Unknown`] 报错）。
+    pub fn extract_to_with<P: AsRef<Path>>(
+        self,
+        file: P,
+        on_data: &mut dyn FnMut(usize) -> bool,
+    ) -> UnrarResult<OpenArchive<Process, CursorBeforeHeader>> {
+        let dest = pathed::construct(file.as_ref());
+        self.process_watched(private::Operation::Extract, Some(&dest), on_data)
+    }
+
+    /// Origami 补丁：同 [`Self::test`]，`on_data` 的用法见 [`Self::extract_to_with`]。
+    pub fn test_with(
+        self,
+        on_data: &mut dyn FnMut(usize) -> bool,
+    ) -> UnrarResult<OpenArchive<Process, CursorBeforeHeader>> {
+        self.process_watched(private::Operation::Test, None, on_data)
+    }
+
+    fn process_watched(
+        self,
+        operation: private::Operation,
+        file: Option<&pathed::RarStr>,
+        on_data: &mut dyn FnMut(usize) -> bool,
+    ) -> UnrarResult<OpenArchive<Process, CursorBeforeHeader>> {
+        let handle = self.handle.0.as_ptr();
+        let mut watch = Watch { on_data };
+        unsafe {
+            native::RARSetCallback(
+                handle,
+                Some(Watch::callback),
+                &mut watch as *mut _ as native::LPARAM,
+            );
+        }
+        let result = Code::from(pathed::process_file(handle, operation as i32, None, file)).unwrap();
+        // `watch` 即将失效，不能留在句柄里。
+        unsafe { native::RARSetCallback(handle, None, 0) };
+        match result {
+            Code::Success => Ok(OpenArchive {
+                extra: CursorBeforeHeader,
+                damaged: self.damaged,
+                handle: self.handle,
+                flags: self.flags,
+                marker: std::marker::PhantomData,
+            }),
+            _ => Err(UnrarError::from(result, When::Process)),
+        }
+    }
+
     /// extracting into a directory if the filename has unicode characters
     /// does not work on Linux, so we must specify the full path for Linux
     fn dir_extract(
@@ -494,6 +543,37 @@ impl ProcessMode for Test {
     type Output = ();
 
     fn process_data(_: &mut Self::Output, _: &[u8]) {}
+}
+
+/// Origami 补丁：按块通知调用方的回调数据。
+struct Watch<'a> {
+    on_data: &'a mut dyn FnMut(usize) -> bool,
+}
+
+impl Watch<'_> {
+    extern "C" fn callback(
+        msg: native::UINT,
+        user_data: native::LPARAM,
+        _p1: native::LPARAM,
+        p2: native::LPARAM,
+    ) -> c_int {
+        if user_data == 0 {
+            return 0;
+        }
+        match msg {
+            // 找不到下一卷时停下，同 Internal::callback。
+            native::UCM_CHANGEVOLUMEW if p2 == native::RAR_VOL_ASK => -1,
+            native::UCM_PROCESSDATA => {
+                let watch = unsafe { &mut *(user_data as *mut Watch) };
+                if (watch.on_data)(p2 as usize) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            _ => 0,
+        }
+    }
 }
 
 struct Internal<M: ProcessMode> {
@@ -586,6 +666,8 @@ pub struct FileHeader {
     pub file_time: u32,
     pub method: u32,
     pub file_attr: u32,
+    /// Origami 补丁：解压所需的版本，50 以上为 RAR5 格式。
+    pub unpack_version: u32,
 }
 
 impl FileHeader {
@@ -657,6 +739,7 @@ impl From<native::HeaderDataEx> for FileHeader {
             file_time: header.file_time,
             method: header.method,
             file_attr: header.file_attr,
+            unpack_version: header.unp_ver,
         }
     }
 }

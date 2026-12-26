@@ -10,9 +10,11 @@ pub mod encoding;
 pub mod error;
 pub mod extract;
 pub mod list;
+mod output;
 pub mod passwords;
 pub mod preview;
 pub mod progress;
+mod sevenz;
 pub mod volume;
 mod zipraw;
 
@@ -21,7 +23,7 @@ pub use passwords::LazyPasswords;
 pub use progress::{CancelToken, Ctx, NoProgress, Progress, ProgressSink};
 
 use serde::Serialize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -300,22 +302,44 @@ fn decompressed_head(path: &Path, single: Format, n: usize) -> anyhow::Result<Ve
     Ok(buf)
 }
 
-/// Sanitize an entry path coming from an archive: strip absolute prefixes and `..`.
+/// 把归档里的条目名变成可以安全拼到目标目录后面的相对路径：去掉盘符、开头的 `/`
+/// 和 `..`，并替换 Windows 不允许的名字。什么都不剩时返回 None。
 pub fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
-    let p = Path::new(name);
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(s) => out.push(s),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+    for (i, c) in name.split(is_sep).enumerate() {
+        let drive = cfg!(windows) && i == 0 && c.len() == 2 && c.ends_with(':');
+        if !drive && !matches!(c, "" | "." | "..") {
+            out.push(safe_component(c));
         }
     }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+#[cfg(not(windows))]
+fn safe_component(c: &str) -> String {
+    // 名字里的 NUL 会让系统调用直接失败。
+    c.replace('\0', "_")
+}
+
+/// Windows 的非法字符、结尾的点和空格换成 `_`，保留设备名前加 `_`。冒号尤其不能留：
+/// `C:` 会让 `PathBuf::push` 改从该盘算起，`a.txt:流名` 则写进数据流。
+#[cfg(windows)]
+fn safe_component(c: &str) -> String {
+    let mut s: String =
+        c.chars().map(|ch| if ch < ' ' || r#"<>:"|?*"#.contains(ch) { '_' } else { ch }).collect();
+    let kept = s.trim_end_matches(['.', ' ']).len();
+    let tail = s.len() - kept;
+    s.truncate(kept);
+    s.extend(std::iter::repeat_n('_', tail));
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let numbered = |p: &str| {
+        stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|d| "123456789¹²³".contains(d)))
+    };
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
+        s.insert(0, '_');
     }
+    s
 }
 
 #[cfg(test)]

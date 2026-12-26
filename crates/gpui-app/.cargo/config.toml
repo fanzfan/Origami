@@ -1,3 +1,9 @@
 # Windows 版静态链接 C 运行时，exe 拷到没装 VC++ 运行库的机器上也能直接跑。
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# libunrar 用 C++ 异常中止解压，而 cc 不会替 MSVC 打开异常展开：不加这个参数，中止时
+# 析构函数不执行，写到一半的文件一直被占用，删不掉。
+[env]
+CXXFLAGS_x86_64_pc_windows_msvc = "-EHsc"
+CXXFLAGS_aarch64_pc_windows_msvc = "-EHsc"

@@ -23,6 +23,8 @@ mod pathbar;
 mod properties;
 mod tree;
 
+pub use tree::fmt_date;
+
 use crate::i18n::{tr, tr_count, tr_with};
 use crate::icons::UiIcon;
 use crate::settings::AppSettings;
@@ -366,9 +368,8 @@ impl ArchiveBrowser {
         if !self.editable || self.selected.is_empty() {
             return;
         }
+        // 主窗口确认后才真正删除；取消时保留选中项。
         cx.emit(AppAction::Remove(self.selected_paths()));
-        self.selected.clear();
-        cx.notify();
     }
 
     /// 方向键移动单选（Tauri 版没有，原生列表的常见操作）。

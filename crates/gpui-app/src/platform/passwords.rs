@@ -468,9 +468,9 @@ pub fn saves_in_flight() -> bool {
     SAVES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
-/// 在后台线程保存密码，`used` 时再标记刚刚成功使用。凭据库可能弹系统授权（macOS 钥匙串），
-/// 不能放在界面线程上等用户回答。
-pub fn save_in_background(password: String, used: bool) {
+/// 密码刚刚成功使用：在后台线程标记一下；`save`（用户勾选了保存）时先存进密码库。
+/// 凭据库可能弹系统授权（macOS 钥匙串），不能放在界面线程上等用户回答。
+pub fn used_in_background(password: String, save: bool) {
     use std::sync::atomic::Ordering;
     /// 线程结束（包括 panic）时把计数减回去。
     struct InFlight;
@@ -484,12 +484,13 @@ pub fn save_in_background(password: String, used: bool) {
     let guard = InFlight;
     let spawned = std::thread::Builder::new().name("save-password".into()).spawn(move || {
         let _guard = guard;
-        if let Err(e) = add(password.clone(), None) {
-            eprintln!("保存密码失败：{e:#}");
+        if save {
+            if let Err(e) = add(password.clone(), None) {
+                eprintln!("保存密码失败：{e:#}");
+            }
         }
-        if used {
-            mark_used(&password);
-        }
+        // 只更新已经存过的密码，没存的不会因此留下记录。
+        mark_used(&password);
     });
     if let Err(e) = spawned {
         // 闭包（连同 guard）已被丢弃，计数已减回。
