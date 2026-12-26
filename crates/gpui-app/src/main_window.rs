@@ -8,7 +8,10 @@ use crate::dialogs;
 use crate::i18n::{explain_error, tr, tr_count, tr_with};
 use crate::icons::UiIcon;
 use crate::jobs::{self, Job, JobError, JobKind};
+use crate::dialogs::confirm::{Confirm, Tone as ButtonTone};
+use crate::dialogs::password_prompt::PromptAnswer;
 use crate::model::{AppAction, LoadedArchive, ToastKind};
+use crate::opened::{self, OpenedFiles, WriteBack};
 use crate::settings::AppSettings;
 use crate::shell::actions::OpenSettings;
 use crate::shell::assets::LOGO;
@@ -20,9 +23,10 @@ use crate::views::browser::ArchiveBrowser;
 use crate::views::explorer::FileExplorer;
 use crate::views::welcome::Welcome;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable, TitleBar, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use origami_core::extract::OnConflict;
 use origami_core::Ctx;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -54,6 +58,12 @@ pub struct OrigamiWindow {
     /// 有外部文件正拖过窗口。
     drag_over: bool,
     job: Option<ActiveJob>,
+    /// 交给外部程序打开的临时副本。
+    opened: OpenedFiles,
+    /// 正在问“是否关闭”或“是否写回”，不要再叠一个。
+    asking: bool,
+    /// 用户已确认关闭，等任务取消、清理完就关窗。
+    closing: bool,
     /// 上次设置到系统的窗口标题。
     window_title: String,
     /// 上次施加的窗口材质参数（材质、透明度、主题、深浅），变化时才重新施加。
@@ -77,6 +87,12 @@ impl OrigamiWindow {
             cx.observe_window_appearance(window, |this, window, cx| {
                 crate::theme::on_system_appearance_changed(cx);
                 this.sync_material(window, cx);
+            }),
+            // 从外部程序切回来时，看看打开过的文件有没有改动。
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.check_opened(window, cx);
+                }
             }),
         ];
         let focus = cx.focus_handle();
@@ -102,6 +118,9 @@ impl OrigamiWindow {
             archive_cwd: String::new(),
             drag_over: false,
             job: None,
+            opened: OpenedFiles::default(),
+            asking: false,
+            closing: false,
             window_title: String::new(),
             material_key: None,
             browser_sub: None,
@@ -124,7 +143,7 @@ impl OrigamiWindow {
             AppAction::OpenFile(p) => cx.open_with_system(&p),
             AppAction::Compress(paths) => self.open_create(paths, window, cx),
             AppAction::Extract(entries) => self.open_extract(entries, window, cx),
-            AppAction::Test => self.run_test(None, window, cx),
+            AppAction::Test => self.run_test(window, cx),
             AppAction::Preview(entry) => {
                 if let Some(a) = &self.archive {
                     crate::views::preview::open_preview(
@@ -137,9 +156,9 @@ impl OrigamiWindow {
                     );
                 }
             }
-            AppAction::OpenEntryExternal(entry) => self.open_external(entry, None, window, cx),
+            AppAction::OpenEntryExternal(entry) => self.open_external(entry, window, cx),
             AppAction::AddFiles { dir } => self.pick_files_to_add(dir, window, cx),
-            AppAction::Remove(entries) => self.run_remove(entries, window, cx),
+            AppAction::Remove(entries) => self.confirm_remove(entries, window, cx),
             AppAction::EncodingChanged(enc) => self.reopen_with_encoding(enc, window, cx),
             AppAction::NavigateFs(path) => {
                 // 路径栏里手输的可能是文件：归档就打开，普通文件则进入它所在的目录。
@@ -158,13 +177,8 @@ impl OrigamiWindow {
                 self.browse(Some(path), window, cx);
             }
             AppAction::CwdChanged(cwd) => self.archive_cwd = cwd,
-            AppAction::DragNeedsPassword => self.ask_password(window, cx, |this, pw, window, cx| {
-                if let Some(a) = &mut this.archive {
-                    a.password = Some(pw.clone());
-                }
-                if let Some(b) = &this.browser {
-                    b.update(cx, |b, _| b.set_password(pw));
-                }
+            AppAction::DragExtracted => self.password_worked(),
+            AppAction::DragNeedsPassword => self.ask_password(window, cx, |this, window, cx| {
                 this.toast(ToastKind::Info, tr("app.info.dragPasswordSaved"), window, cx);
             }),
             AppAction::Toast(kind, text) => toast::push(window, cx, kind, text),
@@ -193,7 +207,7 @@ impl OrigamiWindow {
     pub fn open_archive(
         &mut self,
         path: PathBuf,
-        password: Option<String>,
+        password: Option<PromptAnswer>,
         encoding: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -201,7 +215,7 @@ impl OrigamiWindow {
         let enc = encoding.unwrap_or_else(|| self.encoding.clone());
         self.set_loading(true, cx);
         let task = cx.background_executor().spawn({
-            let (path, password, enc) = (path.clone(), password.clone(), enc.clone());
+            let (path, password, enc) = (path.clone(), password.clone().map(|a| a.password), enc.clone());
             async move { origami_core::list::list(&path, &jobs::list_opts_with(password, &enc)) }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -246,14 +260,22 @@ impl OrigamiWindow {
     fn show_archive(
         &mut self,
         path: PathBuf,
-        password: Option<String>,
+        answer: Option<PromptAnswer>,
         encoding: String,
         info: origami_core::ArchiveInfo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let password = info.used_password.clone().or(password);
-        let loaded = LoadedArchive { path: path.clone(), info, password, encoding: encoding.clone() };
+        // 列表本身就要密码时，成功即说明密码有效；ZIP 等不加密文件名的格式此时还没验证过。
+        let used = info.used_password.clone();
+        let verified = answer.as_ref().is_some_and(|a| used.as_deref() == Some(a.password.as_str()));
+        let mut save_password = answer.as_ref().is_some_and(|a| a.save);
+        if let (true, Some(a)) = (verified, &answer) {
+            crate::platform::passwords::used_in_background(a.password.clone(), a.save);
+            save_password = false;
+        }
+        let password = used.or(answer.map(|a| a.password));
+        let loaded = LoadedArchive { path: path.clone(), info, password, save_password, encoding: encoding.clone() };
         self.encoding = encoding;
         let same_archive = self.archive.as_ref().is_some_and(|a| a.path == path);
         self.archive = Some(loaded.clone());
@@ -278,7 +300,7 @@ impl OrigamiWindow {
     fn reopen_with_encoding(&mut self, enc: String, window: &mut Window, cx: &mut Context<Self>) {
         self.encoding = enc.clone();
         if let Some(a) = &self.archive {
-            let (path, pw) = (a.path.clone(), a.password.clone());
+            let (path, pw) = (a.path.clone(), a.prompt_answer());
             self.open_archive(path, pw, Some(enc), window, cx);
         }
     }
@@ -286,7 +308,7 @@ impl OrigamiWindow {
     /// 重新读取当前归档（增删条目后）。
     fn reload_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = &self.archive {
-            let (path, pw, enc) = (a.path.clone(), a.password.clone(), a.encoding.clone());
+            let (path, pw, enc) = (a.path.clone(), a.prompt_answer(), a.encoding.clone());
             self.open_archive(path, pw, Some(enc), window, cx);
         }
     }
@@ -424,12 +446,13 @@ impl OrigamiWindow {
         self.job.is_some()
     }
 
-    /// 启动一个后台任务并显示进度层；结束后关掉进度层再调 `on_done`。
+    /// 启动一个后台任务并显示进度层；结束后关掉进度层再调 `on_done`。`work` 的第二个参数
+    /// 是“遇到重名就问用户”的策略，解压到用户的文件夹时用。
     fn start_job(
         &mut self,
         kind: JobKind,
         title_key: &str,
-        work: impl FnOnce(&Ctx) -> origami_core::Result<String> + Send + 'static,
+        work: impl FnOnce(&Ctx, OnConflict) -> origami_core::Result<String> + Send + 'static,
         on_done: impl FnOnce(&mut Self, Result<String, JobError>, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -440,7 +463,7 @@ impl OrigamiWindow {
             return;
         }
         let subject = self.archive.as_ref().map(|a| file_name(&a.path)).unwrap_or_default();
-        let job = jobs::spawn(kind, subject, work);
+        let job = jobs::spawn_asking(kind, subject, work);
         let icon = match kind {
             JobKind::Extract => UiIcon::Extract,
             JobKind::Compress => UiIcon::Archive,
@@ -453,12 +476,27 @@ impl OrigamiWindow {
             if let Some(result) = job.snapshot().result {
                 let _ = this.update_in(cx, move |this, window, cx| {
                     this.job = None;
-                    on_done(this, result, window, cx);
+                    if std::mem::take(&mut this.closing) {
+                        this.request_close(window, cx);
+                    } else {
+                        on_done(this, result, window, cx);
+                        this.check_opened(window, cx);
+                    }
                     cx.notify();
                 });
                 break;
             }
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
+            let question = job.take_question();
+            let shown = this.update_in(cx, |_, window, cx| {
+                if let Some(conflict) = question {
+                    let job = job.clone();
+                    dialogs::conflict::open(conflict, move |reply, _, _| job.answer(reply), window, cx);
+                }
+                cx.notify();
+            });
+            if shown.is_err() {
+                // 窗口没了，没有人能看到进度或回答询问。
+                job.cancel();
                 break;
             }
         })
@@ -488,19 +526,14 @@ impl OrigamiWindow {
         self.start_job(
             JobKind::Extract,
             "app.status.extracting",
-            move |ctx| {
-                let opts = jobs::extract_opts_with(password.clone(), &encoding, entries, smart);
-                let r = origami_core::extract::extract(ctx, &path, &dest, &opts);
-                // 用户输入的密码解压成功：存进密码库，下次自动尝试（同 Tauri 版）。
-                if r.is_ok() {
-                    if let Some(pw) = &password {
-                        crate::platform::passwords::save_in_background(pw.clone(), true);
-                    }
-                }
-                r
+            move |ctx, on_conflict| {
+                let mut opts = jobs::extract_opts_with(password, &encoding, entries, smart);
+                opts.on_conflict = on_conflict;
+                origami_core::extract::extract(ctx, &path, &dest, &opts)
             },
             move |this, result, window, cx| match result {
                 Ok(out) => {
+                    this.password_worked();
                     this.toast(ToastKind::Ok, tr("app.success.extracted"), window, cx);
                     if open_after && !out.is_empty() {
                         cx.open_with_system(Path::new(&out));
@@ -508,10 +541,7 @@ impl OrigamiWindow {
                 }
                 Err(JobError::PasswordRequired) => {
                     let (dest, entries) = retry;
-                    this.ask_password(window, cx, move |this, pw, window, cx| {
-                        if let Some(a) = &mut this.archive {
-                            a.password = Some(pw);
-                        }
+                    this.ask_password(window, cx, move |this, window, cx| {
                         this.run_extract(dest.clone(), smart, entries.clone(), window, cx);
                     });
                 }
@@ -528,21 +558,40 @@ impl OrigamiWindow {
         );
     }
 
-    /// 弹密码框；用户确认后回调 `on_password`（取消则什么也不做）。
+    /// 当前归档的密码刚刚用成功了：用户勾选过保存就存进密码库，否则只更新已存密码的使用时间。
+    fn password_worked(&mut self) {
+        if let Some(a) = &mut self.archive {
+            if let Some(pw) = &a.password {
+                let save = std::mem::take(&mut a.save_password);
+                crate::platform::passwords::used_in_background(pw.clone(), save);
+            }
+        }
+    }
+
+    /// 弹密码框；用户确认后记为当前归档的密码，再回调 `on_password`（取消则什么也不做）。
     fn ask_password(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        on_password: impl Fn(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+        on_password: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let weak = cx.entity().downgrade();
         let on_password = std::rc::Rc::new(on_password);
         dialogs::password_prompt::open(
-            move |pw, window, cx| {
-                if let Some(pw) = pw {
-                    let f = on_password.clone();
-                    let _ = weak.update(cx, |this, cx| f(this, pw, window, cx));
-                }
+            move |answer, window, cx| {
+                let Some(PromptAnswer { password, save }) = answer else { return };
+                let f = on_password.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(a) = &mut this.archive {
+                        this.opened.set_password(&a.path, &password);
+                        a.password = Some(password.clone());
+                        a.save_password = save;
+                    }
+                    if let Some(b) = &this.browser {
+                        b.update(cx, |b, _| b.set_password(password));
+                    }
+                    f(this, window, cx)
+                });
             },
             window,
             cx,
@@ -588,7 +637,7 @@ impl OrigamiWindow {
         self.start_job(
             JobKind::Compress,
             "app.status.compressing",
-            move |ctx| jobs::run_create_with(ctx, &dest, &sources, &opts),
+            move |ctx, _| jobs::run_create_with(ctx, &dest, &sources, &opts),
             |this, result, window, cx| match result {
                 Ok(_) => {
                     this.toast(ToastKind::Ok, tr("app.success.compressed"), window, cx);
@@ -622,18 +671,28 @@ impl OrigamiWindow {
             return;
         }
         let count = list.len() as u64;
+        let retry = (sources.clone(), dir.clone());
         let (path, password, encoding) = (a.path.clone(), a.password.clone(), a.encoding.clone());
         self.start_job(
             JobKind::Compress,
             "app.status.adding",
-            move |ctx| {
-                origami_core::edit::add_files(ctx, &path, &list, &dir, &jobs::edit_opts(password, &encoding))
-                    .map(|_| String::new())
+            move |ctx, _| {
+                jobs::edit_with_passwords(password, |pw| {
+                    origami_core::edit::add_files(ctx, &path, &list, &dir, &jobs::edit_opts(pw, &encoding))
+                })
             },
             move |this, result, window, cx| match result {
                 Ok(_) => {
+                    this.password_worked();
                     this.toast(ToastKind::Ok, tr_count("app.success.added", count, &[]), window, cx);
                     this.reload_archive(window, cx);
+                }
+                // 加密包：新文件也要加密，先问密码。
+                Err(JobError::PasswordRequired) => {
+                    let (sources, dir) = retry;
+                    this.ask_password(window, cx, move |this, window, cx| {
+                        this.add_sources(sources.clone(), dir.clone(), window, cx);
+                    });
                 }
                 Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
                 Err(e) => this.toast(
@@ -648,24 +707,58 @@ impl OrigamiWindow {
         );
     }
 
+    fn confirm_remove(&mut self, entries: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = &self.archive else { return };
+        if entries.is_empty() || self.busy() {
+            return;
+        }
+        let archive = file_name(&a.path);
+        let confirm = Confirm {
+            title: tr("gpui.remove.title"),
+            icon: UiIcon::Delete,
+            message: tr_count("gpui.remove.message", entries.len() as u64, &[("archive", archive)]),
+            items: entries.clone(),
+            cancel: tr("common.cancel"),
+            buttons: vec![(tr("gpui.remove.confirm"), ButtonTone::Danger)],
+        };
+        let weak = cx.entity().downgrade();
+        dialogs::confirm::open(
+            confirm,
+            move |choice, window, cx| {
+                if choice.is_some() {
+                    let _ = weak.update(cx, |this, cx| this.run_remove(entries.clone(), window, cx));
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
     fn run_remove(&mut self, entries: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = &self.archive else { return };
         if entries.is_empty() {
             return;
         }
         let count = entries.len() as u64;
+        let retry = entries.clone();
         let (path, password, encoding) = (a.path.clone(), a.password.clone(), a.encoding.clone());
         self.start_job(
             JobKind::Compress,
             "app.status.removing",
-            move |ctx| {
-                origami_core::edit::remove_entries(ctx, &path, &entries, &jobs::edit_opts(password, &encoding))
-                    .map(|_| String::new())
+            move |ctx, _| {
+                jobs::edit_with_passwords(password, |pw| {
+                    origami_core::edit::remove_entries(ctx, &path, &entries, &jobs::edit_opts(pw, &encoding))
+                })
             },
             move |this, result, window, cx| match result {
                 Ok(_) => {
                     this.toast(ToastKind::Ok, tr_count("app.success.removed", count, &[]), window, cx);
                     this.reload_archive(window, cx);
+                }
+                Err(JobError::PasswordRequired) => {
+                    this.ask_password(window, cx, move |this, window, cx| {
+                        this.run_remove(retry.clone(), window, cx);
+                    });
                 }
                 Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
                 Err(e) => this.toast(
@@ -680,26 +773,23 @@ impl OrigamiWindow {
         );
     }
 
-    fn run_test(&mut self, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = &self.archive else { return };
-        let path = a.path.clone();
-        let password = password.or_else(|| a.password.clone());
+        let (path, password) = (a.path.clone(), a.password.clone());
         self.start_job(
             JobKind::Test,
             "app.status.verifying",
-            move |ctx| {
+            move |ctx, _| {
                 origami_core::extract::test_archive(ctx, &path, "gpui", password, jobs::lazy_passwords())
                     .map(|_| String::new())
             },
             |this, result, window, cx| match result {
-                Ok(_) => this.toast(ToastKind::Ok, tr("app.success.verified"), window, cx),
+                Ok(_) => {
+                    this.password_worked();
+                    this.toast(ToastKind::Ok, tr("app.success.verified"), window, cx)
+                }
                 Err(JobError::PasswordRequired) => {
-                    this.ask_password(window, cx, |this, pw, window, cx| {
-                        if let Some(a) = &mut this.archive {
-                            a.password = Some(pw.clone());
-                        }
-                        this.run_test(Some(pw), window, cx);
-                    });
+                    this.ask_password(window, cx, |this, window, cx| this.run_test(window, cx));
                 }
                 Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
                 Err(e) => this.toast(
@@ -714,28 +804,39 @@ impl OrigamiWindow {
         );
     }
 
-    /// 解压单个条目到缓存目录再交给系统默认程序（同 Tauri 版 `extract_entry_to_temp`）。
-    /// 走 `start_job`：有进度层和取消，任务进行中不会再起第二个（连点两次不会并行解到同一目录）。
-    fn open_external(&mut self, entry: String, password: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// 解压单个条目到缓存目录再交给系统默认程序。副本的跟踪和清理见 `opened.rs`。
+    /// 走 `start_job`：有进度层和取消，任务进行中不会再起第二个。
+    fn open_external(&mut self, entry: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(a) = &self.archive else { return };
-        let path = a.path.clone();
-        let password = password.or_else(|| a.password.clone());
-        let encoding = a.encoding.clone();
+        // 已经打开过：沿用那份副本，用户改过的内容不能被重新解压的盖掉。
+        if let Some(file) = self.opened.reusable(&a.path, &entry) {
+            cx.open_with_system(&file);
+            return;
+        }
+        let a = a.clone();
+        let dir = opened::new_dir();
         let retry_entry = entry.clone();
         self.start_job(
             JobKind::Extract,
             "app.status.extracting",
-            move |ctx| {
-                extract_entry_to_temp(ctx, &path, &entry, password, &encoding).map(|p| p.to_string_lossy().into_owned())
+            {
+                let (a, dir, entry) = (a.clone(), dir.clone(), entry.clone());
+                move |ctx, _| {
+                    opened::extract(ctx, &a.path, &entry, a.password, &a.encoding, &dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                }
             },
             move |this, result, window, cx| match result {
-                Ok(file) => cx.open_with_system(Path::new(&file)),
+                Ok(file) => {
+                    this.password_worked();
+                    let file = PathBuf::from(file);
+                    let split = a.info.volumes.is_some();
+                    this.opened.add(&a.path, &a.info.format, split, &entry, &a.encoding, a.password, dir, file.clone());
+                    cx.open_with_system(&file)
+                }
                 Err(JobError::PasswordRequired) => {
-                    this.ask_password(window, cx, move |this, pw, window, cx| {
-                        if let Some(a) = &mut this.archive {
-                            a.password = Some(pw.clone());
-                        }
-                        this.open_external(retry_entry.clone(), Some(pw), window, cx);
+                    this.ask_password(window, cx, move |this, window, cx| {
+                        this.open_external(retry_entry.clone(), window, cx);
                     });
                 }
                 Err(JobError::Cancelled) => {}
@@ -749,6 +850,198 @@ impl OrigamiWindow {
             window,
             cx,
         );
+    }
+
+    /// 外部程序改过打开的文件：问要不要写回归档。
+    fn check_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking || self.closing || self.busy() || self.loading || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(f) = self.opened.take_newly_modified() else { return };
+        let names = [("name", f.name()), ("archive", file_name(&f.archive))];
+        let confirm = if f.writable {
+            Confirm {
+                title: tr("gpui.opened.title"),
+                icon: UiIcon::FileArchive,
+                message: tr_with("gpui.opened.message", &names),
+                items: Vec::new(),
+                cancel: tr("gpui.opened.later"),
+                buttons: vec![(tr("gpui.opened.save"), ButtonTone::Primary)],
+            }
+        } else {
+            Confirm {
+                title: tr("gpui.opened.readonlyTitle"),
+                icon: UiIcon::FileArchive,
+                message: tr_with("gpui.opened.readonlyMessage", &names),
+                items: Vec::new(),
+                cancel: tr("common.close"),
+                buttons: vec![(tr("gpui.opened.reveal"), ButtonTone::Primary)],
+            }
+        };
+        self.asking = true;
+        let weak = cx.entity().downgrade();
+        dialogs::confirm::open(
+            confirm,
+            move |choice, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.asking = false;
+                    match choice {
+                        Some(_) if f.writable => this.write_back(vec![WriteBack::from(&f)], false, window, cx),
+                        Some(_) => cx.reveal_path(&f.file),
+                        // 可能还有别的文件也改过。
+                        None => this.check_opened(window, cx),
+                    }
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 把改过的副本逐个写回各自的归档；`then_close` 时全部成功后关闭窗口。
+    fn write_back(&mut self, mut items: Vec<WriteBack>, then_close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = items.pop() else {
+            if then_close {
+                self.request_close(window, cx);
+            } else {
+                self.toast(ToastKind::Ok, tr("gpui.opened.saved"), window, cx);
+            }
+            return;
+        };
+        let work = item.clone();
+        self.start_job(
+            JobKind::Compress,
+            "app.status.adding",
+            move |ctx, _| work.run(ctx),
+            move |this, result, window, cx| match result {
+                Ok(_) => {
+                    this.opened.mark_saved(&item);
+                    if let Some(PromptAnswer { password, save }) = item.answer {
+                        crate::platform::passwords::used_in_background(password, save);
+                    }
+                    if !then_close && this.archive.as_ref().is_some_and(|a| a.path == item.archive) {
+                        this.reload_archive(window, cx);
+                    }
+                    this.write_back(items, then_close, window, cx);
+                }
+                Err(JobError::PasswordRequired) => {
+                    let weak = cx.entity().downgrade();
+                    dialogs::password_prompt::open(
+                        move |answer, window, cx| {
+                            if answer.is_none() {
+                                return;
+                            }
+                            let (mut items, mut item) = (items.clone(), item.clone());
+                            item.answer = answer;
+                            items.push(item);
+                            let _ = weak.update(cx, |this, cx| this.write_back(items, then_close, window, cx));
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                Err(JobError::Cancelled) => this.toast(ToastKind::Info, tr("common.cancelled"), window, cx),
+                Err(e) => this.toast(
+                    ToastKind::Error,
+                    tr_with("app.error.add", &[("message", explain_error(&e.token()))]),
+                    window,
+                    cx,
+                ),
+            },
+            window,
+            cx,
+        );
+    }
+
+    // ---------------- 关闭窗口 ----------------
+
+    /// 窗口能否立即关闭。任务还在进行，或有修改没写回时先问用户，确认后再关。
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.asking || self.closing {
+            return false;
+        }
+        let weak = cx.entity().downgrade();
+        if self.busy() {
+            self.asking = true;
+            let confirm = Confirm {
+                title: tr("gpui.closing.title"),
+                icon: UiIcon::Archive,
+                message: tr("gpui.closing.message"),
+                items: Vec::new(),
+                cancel: tr("gpui.closing.keep"),
+                buttons: vec![(tr("gpui.closing.confirm"), ButtonTone::Danger)],
+            };
+            dialogs::confirm::open(
+                confirm,
+                move |choice, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.asking = false;
+                        if choice.is_none() {
+                            return;
+                        }
+                        if this.busy() {
+                            // 等引擎停下并清掉写了一半的文件再关，见 `start_job`。
+                            this.closing = true;
+                            this.cancel_job(cx);
+                        } else {
+                            this.request_close(window, cx);
+                        }
+                    });
+                },
+                window,
+                cx,
+            );
+            return false;
+        }
+        let unsaved = self.opened.unsaved();
+        if unsaved.is_empty() {
+            self.opened.clean();
+            return true;
+        }
+        self.asking = true;
+        let writable = unsaved.iter().all(|f| f.writable);
+        let first = if writable {
+            (tr("gpui.opened.closeSave"), ButtonTone::Primary)
+        } else {
+            (tr("gpui.opened.reveal"), ButtonTone::Primary)
+        };
+        let confirm = Confirm {
+            title: tr("gpui.opened.closeTitle"),
+            icon: UiIcon::FileArchive,
+            message: tr_count("gpui.opened.closeMessage", unsaved.len() as u64, &[]),
+            items: unsaved.iter().map(|f| format!("{} — {}", f.name(), file_name(&f.archive))).collect(),
+            cancel: tr("common.cancel"),
+            buttons: vec![(tr("gpui.opened.closeDiscard"), ButtonTone::Danger), first],
+        };
+        dialogs::confirm::open(
+            confirm,
+            move |choice, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.asking = false;
+                    match choice {
+                        None => {}
+                        Some(0) => {
+                            this.opened.discard();
+                            this.request_close(window, cx);
+                        }
+                        Some(_) if writable => {
+                            this.write_back(unsaved.iter().map(WriteBack::from).collect(), true, window, cx)
+                        }
+                        Some(_) => unsaved.iter().filter(|f| !f.writable).for_each(|f| cx.reveal_path(&f.file)),
+                    }
+                });
+            },
+            window,
+            cx,
+        );
+        false
+    }
+
+    /// 关闭窗口，与点标题栏的关闭按钮相同。
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.should_close(window, cx) {
+            window.defer(cx, |window, _| window.remove_window());
+        }
     }
 
     fn cancel_job(&mut self, cx: &mut Context<Self>) {
@@ -1061,31 +1354,6 @@ impl Render for OrigamiWindow {
 
 pub fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
-}
-
-/// 单个条目解压到 `cache_dir()/open/<哈希>/` 并返回完整路径（同 Tauri 版 `extract_entry_to_temp`）。
-fn extract_entry_to_temp(
-    ctx: &Ctx,
-    archive: &Path,
-    entry: &str,
-    password: Option<String>,
-    encoding: &str,
-) -> origami_core::Result<PathBuf> {
-    use std::hash::{Hash, Hasher};
-    let missing = || origami_core::Error::Other(anyhow::anyhow!("{entry}"));
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    archive.hash(&mut h);
-    entry.hash(&mut h);
-    let dest = crate::paths::cache_dir().join("open").join(format!("{:016x}", h.finish()));
-    std::fs::create_dir_all(&dest).map_err(|e| origami_core::Error::Other(e.into()))?;
-    let opts = jobs::extract_opts_with(password, encoding, vec![entry.to_string()], false);
-    origami_core::extract::extract(ctx, archive, &dest, &opts)?;
-    let out = dest.join(origami_core::sanitize_rel_path(entry).ok_or_else(missing)?);
-    if out.exists() {
-        Ok(out)
-    } else {
-        Err(missing())
-    }
 }
 
 /// 本机时区相对 UTC 的偏移（秒）。须在启动其他线程之前调用一次（Linux 上

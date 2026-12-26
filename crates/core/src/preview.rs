@@ -2,6 +2,9 @@ use crate::Error;
 use super::volume;
 use super::{detect_format, Format};
 use crate::encoding::decode_name;
+use crate::passwords::{attempts, RarPasswordCheck};
+use crate::progress::CancelToken;
+use crate::sevenz::SevenZ;
 use base64::Engine;
 use serde::Serialize;
 use std::io::{BufReader, Read};
@@ -135,93 +138,50 @@ fn preview_entry_inner(
                 if name != entry_path {
                     continue;
                 }
-                let mut f = if encrypted {
-                    let mut cands = Vec::new();
-                    if let Some(p) = &password {
-                        cands.push(p.clone());
+                if !encrypted {
+                    let (data, truncated) = read_capped(&mut zip.by_index(i)?)?;
+                    return Ok(build_preview(&name, data, truncated, size));
+                }
+                // 读到结尾才会核对校验值，读得出来才算密码正确。
+                let mut found = None;
+                for pw in attempts(&password, &fallbacks).flatten() {
+                    let mut f = match zip.by_index_decrypt(i, pw.as_bytes()) {
+                        Ok(f) => f,
+                        Err(zip::result::ZipError::InvalidPassword) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if let Ok(read) = read_capped(&mut f) {
+                        found = Some(read);
+                        break;
                     }
-                    cands.extend(fallbacks.get().iter().cloned());
-                    let mut found = None;
-                    for pw in cands {
-                        if zip.by_index_decrypt(i, pw.as_bytes()).is_ok() {
-                            found = Some(pw);
-                            break;
-                        }
-                    }
-                    let pw = found.ok_or_else(|| anyhow::Error::from(Error::PasswordRequired))?;
-                    zip.by_index_decrypt(i, pw.as_bytes())?
-                } else {
-                    zip.by_index(i)?
-                };
-                let (data, truncated) = read_capped(&mut f)?;
+                }
+                let (data, truncated) = found.ok_or(Error::PasswordRequired)?;
                 return Ok(build_preview(&name, data, truncated, size));
             }
             anyhow::bail!("条目不存在: {entry_path}")
         }
         Format::SevenZ => {
-            use sevenz_rust2::{ArchiveReader, Password};
-            let mut cands: Vec<Option<String>> = vec![password.clone()];
-            cands.extend(fallbacks.get().iter().cloned().map(Some));
-            let mut last = anyhow::anyhow!("条目不存在: {entry_path}");
-            for cand in cands {
-                let pw = cand
-                    .as_deref()
-                    .map(Password::from)
-                    .unwrap_or_else(Password::empty);
-                let src = match volume::open_reader(archive_path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        last = anyhow::anyhow!("{e}");
-                        continue;
-                    }
-                };
-                match ArchiveReader::new(src, pw) {
-                    Ok(mut r) => {
-                        let mut result: Option<Preview> = None;
-                        let target = entry_path.to_string();
-                        r.for_each_entries(|entry, reader| {
-                            let name = entry.name.replace('\\', "/");
-                            if name == target && !entry.is_directory {
-                                let mut data = Vec::new();
-                                let mut buf = [0u8; 64 * 1024];
-                                let mut truncated = false;
-                                loop {
-                                    match reader.read(&mut buf) {
-                                        Ok(0) => break,
-                                        Ok(n) => {
-                                            data.extend_from_slice(&buf[..n]);
-                                            if data.len() as u64 >= MAX_PREVIEW {
-                                                truncated = true;
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => return Err(sevenz_rust2::Error::Io(e, "".into())),
-                                    }
-                                }
-                                let size = entry.size;
-                                result = Some(build_preview(&name, data, truncated, size));
-                                return Ok(false);
-                            }
-                            Ok(true)
-                        })?;
-                        if let Some(p) = result {
-                            return Ok(p);
-                        }
-                        anyhow::bail!("条目不存在: {entry_path}");
-                    }
-                    Err(e) => last = anyhow::anyhow!("{e}").context(Error::PasswordRequired),
+            let target = |name: &str| name == entry_path;
+            let cancel = CancelToken::default();
+            let mut archive = SevenZ::open(archive_path, &password, &fallbacks, &target, &cancel)?;
+            let mut result = None;
+            archive.for_each(&cancel, |entry, name, r| {
+                if entry.is_directory {
+                    return Ok(true);
                 }
-            }
-            Err(last)
+                let (data, truncated) = read_capped(r)?;
+                result = Some(build_preview(name, data, truncated, entry.size));
+                Ok(false)
+            })?;
+            result.ok_or_else(|| anyhow::anyhow!("条目不存在: {entry_path}"))
         }
         Format::Rar => {
             // unrar 按路径工作：原生分卷给首卷，裸切分先合并到临时文件。
             let native = volume::native_path(archive_path)?;
             let archive_path = native.path();
-            let mut cands: Vec<Option<String>> = vec![password.clone()];
-            cands.extend(fallbacks.get().iter().cloned().map(Some));
             let mut last = anyhow::anyhow!("条目不存在: {entry_path}");
-            for cand in cands {
+            for cand in attempts(&password, &fallbacks) {
+                let mut check = RarPasswordCheck::default();
                 let temp_dir = tempfile::tempdir()?;
                 let temp_file = temp_dir.path().join("preview.bin");
                 let result =
@@ -231,10 +191,12 @@ fn preview_entry_inner(
                             None => unrar::Archive::new(archive_path),
                         };
                         let mut open = archive.open_for_processing()?;
+                        check.opened(open.has_encrypted_headers());
                         loop {
                             let Some(cursor) = open.read_header()? else {
                                 break;
                             };
+                            check.entry(cursor.entry());
                             let name = cursor.entry().filename.to_string_lossy().replace('\\', "/");
                             let size = cursor.entry().unpacked_size;
                             if name == entry_path {
@@ -296,11 +258,10 @@ fn preview_entry_inner(
                     }
                     Ok(None) => anyhow::bail!("条目不存在: {entry_path}"),
                     Err(e) => {
-                        use unrar::error::Code;
                         if volume::is_missing_rar_volume(&e) {
                             return Err(anyhow::anyhow!("RAR_VOLUME_REQUIRED"));
                         }
-                        if matches!(e.code, Code::MissingPassword | Code::BadPassword) {
+                        if check.is_wrong_password(&e) {
                             last = anyhow::Error::from(Error::PasswordRequired);
                             continue;
                         }

@@ -153,7 +153,9 @@ impl ArchiveBrowser {
                         )),
                     }
                 }
-                this.drag_stage = None;
+                if this.drag_stage.take().is_some_and(|s| s.ready()) {
+                    cx.emit(AppAction::DragExtracted);
+                }
                 false
             });
             if !go_on.unwrap_or(false) {

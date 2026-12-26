@@ -10,9 +10,11 @@ use crate::style::DragsWindow;
 use crate::theme::palette;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex, Sizable};
+use gpui_kit::component::{h_flex, v_flex, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// 对话框内缘圆角：外框 16px 减去 1px 描边。GPUI 的 `overflow_hidden` 只按矩形裁剪，
 /// 标题带和页脚的底色得自己带圆角。
@@ -184,4 +186,50 @@ impl Modal {
                     .children(footer),
             )
     }
+}
+
+/// [`open_once`] 的视图发出的回答；None 表示取消。
+pub struct Answer<A>(pub Option<A>);
+
+/// 打开一个只回答一次的对话框：按钮、右上角关闭、Esc 任一先到为准，且一定会回调。
+pub fn open_once<V, A>(
+    view: Entity<V>,
+    width: Pixels,
+    on_result: impl Fn(Option<A>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) where
+    V: Render + EventEmitter<Answer<A>>,
+    A: Clone + 'static,
+{
+    let on_result = Rc::new(on_result);
+    let done = Rc::new(Cell::new(false));
+    {
+        let (on_result, done) = (on_result.clone(), done.clone());
+        window
+            .subscribe(&view, cx, move |_, ev: &Answer<A>, window, cx| {
+                if !done.replace(true) {
+                    window.close_dialog(cx);
+                    on_result(ev.0.clone(), window, cx);
+                }
+            })
+            .detach();
+    }
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (on_result, done) = (on_result.clone(), done.clone());
+        crate::style::dialog_frame(dialog, cx)
+            .w(width)
+            .overlay_closable(false)
+            // 默认的回车会直接关掉对话框而不给出回答；必须明确点按钮。
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, window, cx| {
+                if !done.replace(true) {
+                    // 等对话框关掉再回调，免得回调里新开的对话框被这次关闭误关。
+                    let on_result = on_result.clone();
+                    window.defer(cx, move |window, cx| on_result(None, window, cx));
+                }
+                true
+            })
+            .child(view.clone())
+    });
 }

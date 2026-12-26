@@ -4,6 +4,7 @@
 //! 把用户意图交给主窗口（`main_window`）统一处理：打开、解压、压缩、增删、预览等
 //! 都在主窗口里调引擎、管任务进度和密码重试。视图自己只管展示和选择。
 
+use crate::dialogs::password_prompt::PromptAnswer;
 use origami_core::ArchiveInfo;
 use std::path::PathBuf;
 
@@ -14,8 +15,17 @@ pub struct LoadedArchive {
     pub info: ArchiveInfo,
     /// 打开时用过、确认有效的密码。
     pub password: Option<String>,
+    /// 密码是刚输入的、用户勾选了保存，但还没有验证过；第一次用它成功后再存。
+    pub save_password: bool,
     /// 文件名编码："auto" / "gbk" / "big5" / "shift_jis" …（同 Tauri 版取值）。
     pub encoding: String,
+}
+
+impl LoadedArchive {
+    /// 当前密码，连同是否还要保存。
+    pub fn prompt_answer(&self) -> Option<PromptAnswer> {
+        self.password.clone().map(|password| PromptAnswer { password, save: self.save_password })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +76,8 @@ pub enum AppAction {
 
     /// 拖出条目需要密码：主窗口询问后记住，提示用户再拖一次。
     DragNeedsPassword,
+    /// 拖出的条目已成功解压，说明当前密码有效。
+    DragExtracted,
 
     /// 让主窗口弹一条提示。
     Toast(ToastKind, String),

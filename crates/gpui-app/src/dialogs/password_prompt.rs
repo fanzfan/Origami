@@ -1,7 +1,7 @@
 //! 输入密码（Tauri 版 `PasswordPrompt`）。负责人：dialogs 模块。
 //!
 //! 掩码输入（可切换显示）、回车确认、Esc / 取消回调 `None`，打开时自动聚焦输入框。
-//! 勾选“保存到密码管理器”时确认即写入密码库（同 Tauri 版 `api.pwAdd`）。
+//! 是否勾选“保存到密码管理器”随密码一起交回，由调用方在密码确实有效后再保存。
 
 
 use super::extract::ui;
@@ -17,8 +17,15 @@ use crate::style::{BrandButton, ControlShape};
 use std::cell::Cell;
 use std::rc::Rc;
 
+/// 用户输入的密码，以及是否要保存。
+#[derive(Clone, Debug)]
+pub struct PromptAnswer {
+    pub password: String,
+    pub save: bool,
+}
+
 enum PromptEvent {
-    Submit(String),
+    Submit(PromptAnswer),
     Cancel,
 }
 
@@ -27,19 +34,21 @@ struct PasswordPrompt {
     save: bool,
     /// 上一次输入的密码不对，显示提示。
     wrong: bool,
+    /// 归档的文件名；同一个窗口要处理多个归档时用来说明问的是哪一个。
+    archive: Option<String>,
     _subs: Vec<Subscription>,
 }
 
 impl EventEmitter<PromptEvent> for PasswordPrompt {}
 
 impl PasswordPrompt {
-    fn new(wrong: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(wrong: bool, archive: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(tr("passwords.prompt.placeholder")));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => this.submit(cx),
             _ => cx.notify(),
         });
-        Self { input, save: true, wrong, _subs: vec![sub] }
+        Self { input, save: true, wrong, archive, _subs: vec![sub] }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -47,10 +56,7 @@ impl PasswordPrompt {
         if pw.is_empty() {
             return;
         }
-        if self.save {
-            crate::platform::passwords::save_in_background(pw.clone(), false);
-        }
-        cx.emit(PromptEvent::Submit(pw));
+        cx.emit(PromptEvent::Submit(PromptAnswer { password: pw, save: self.save }));
     }
 }
 
@@ -58,6 +64,9 @@ impl Render for PasswordPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.input.read(cx).value().is_empty();
         let body = v_flex()
+            .when_some(self.archive.clone(), |d, name| {
+                d.child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(name))
+            })
             .child(ui::hint(tr("passwords.prompt.hint"), cx))
             .when(self.wrong, |d| d.child(ui::note(tr("gpui.passwords.prompt.wrong"), true, cx)))
             .child(ui::input(&self.input, cx).mask_toggle())
@@ -90,20 +99,22 @@ impl Render for PasswordPrompt {
     }
 }
 
-/// 用户确认时回调 `Some(密码)`，取消时回调 `None`。
-pub fn open(on_result: impl Fn(Option<String>, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) {
-    open_with(false, on_result, window, cx);
+/// 用户确认时回调 `Some`，取消时回调 `None`。
+pub fn open(on_result: impl Fn(Option<PromptAnswer>, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) {
+    open_with(false, None, on_result, window, cx);
 }
 
-/// 同 `open`；`wrong` 为真时额外提示“上次输入的密码不对”（重试时用）。
+/// 同 `open`；`wrong` 为真时额外提示“上次输入的密码不对”（重试时用），
+/// `archive` 是要显示的归档文件名。
 pub fn open_with(
     wrong: bool,
-    on_result: impl Fn(Option<String>, &mut Window, &mut App) + 'static,
+    archive: Option<String>,
+    on_result: impl Fn(Option<PromptAnswer>, &mut Window, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let prompt = cx.new(|cx| PasswordPrompt::new(wrong, window, cx));
-    let on_result: Rc<dyn Fn(Option<String>, &mut Window, &mut App)> = Rc::new(on_result);
+    let prompt = cx.new(|cx| PasswordPrompt::new(wrong, archive, window, cx));
+    let on_result: Rc<dyn Fn(Option<PromptAnswer>, &mut Window, &mut App)> = Rc::new(on_result);
     // 回调只触发一次：按钮、回车、Esc、点遮罩任一先到为准。
     let done = Rc::new(Cell::new(false));
 

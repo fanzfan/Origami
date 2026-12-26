@@ -31,5 +31,9 @@ walkdir = "2.5.0"
 zip = { version = "8.6.0", features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "ppmd", "time"] }
 zstd = { version = "0.13.3", features = ["zstdmt"] }
 
+# 读写隔离属性（com.apple.quarantine），见 src/output.rs
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1"
+
 [dev-dependencies]
 tempfile = "3.27.0"

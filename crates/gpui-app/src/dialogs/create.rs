@@ -14,6 +14,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex, Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::dialogs::confirm;
 use crate::dialogs::modal::Modal;
 use crate::icons::UiIcon;
 use crate::style::{BrandButton, ControlShape};
@@ -160,6 +161,8 @@ pub struct CreateForm {
     dest: Entity<InputState>,
     /// 目标路径仍是自动生成的默认值（用户没改过）：切换格式时按新扩展名重新生成。
     dest_auto: bool,
+    /// 系统的保存对话框返回的路径：重名时系统已经问过是否替换。
+    replace_ok: Option<PathBuf>,
     password: Entity<InputState>,
     custom_mb: Entity<InputState>,
     format_sel: Entity<OptSelect>,
@@ -259,6 +262,7 @@ impl CreateForm {
             volume: "0".into(),
             dest,
             dest_auto: true,
+            replace_ok: None,
             password,
             custom_mb,
             format_sel,
@@ -324,6 +328,7 @@ impl CreateForm {
                 let _ = input.update_in(cx, |s, window, cx| s.set_value(p.to_string_lossy().to_string(), window, cx));
                 let _ = this.update(cx, |this, cx| {
                     this.dest_auto = false;
+                    this.replace_ok = Some(p);
                     cx.notify();
                 });
             }
@@ -345,7 +350,7 @@ impl CreateForm {
     }
 
     /// 校验后发出 `Confirm`（与点“开始压缩”相同）。
-    pub fn confirm(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_start(cx) {
             return;
         }
@@ -359,7 +364,31 @@ impl CreateForm {
             password: (self.supports_encryption() && !password.is_empty()).then_some(password),
             volume_size: self.volume_size(cx).unwrap_or(0),
         };
-        cx.emit(CreateFormEvent::Confirm(choice));
+        // 手输的路径可能已有文件；从系统的保存对话框选的，系统已经问过。
+        let existing = existing_output(&choice.dest, choice.volume_size)
+            .filter(|p| choice.volume_size > 0 || self.replace_ok.as_ref() != Some(p));
+        let Some(existing) = existing else {
+            cx.emit(CreateFormEvent::Confirm(choice));
+            return;
+        };
+        let weak = cx.entity().downgrade();
+        confirm::open(
+            confirm::Confirm {
+                title: tr("gpui.replaceArchive.title"),
+                icon: UiIcon::FileArchive,
+                message: tr_with("gpui.replaceArchive.message", &[("name", ui::file_name(&existing))]),
+                items: Vec::new(),
+                cancel: tr("common.cancel"),
+                buttons: vec![(tr("gpui.replaceArchive.confirm"), confirm::Tone::Danger)],
+            },
+            move |ok, _, cx| {
+                if ok.is_some() {
+                    let _ = weak.update(cx, |_, cx| cx.emit(CreateFormEvent::Confirm(choice.clone())));
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -520,7 +549,7 @@ impl CreateForm {
                 .label(tr("app.dialog.create.start"))
                 .disabled(!can_start)
                 .brand(can_start, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.confirm(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))
                 .into_any_element(),
         ];
         Modal::new(title, cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(CreateFormEvent::Cancel)))
@@ -537,6 +566,12 @@ impl Render for CreateForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_form(window, cx)
     }
+}
+
+/// 写到 `dest` 会替换掉的已有文件；分卷时看第一卷（单卷装得下时则是 `dest` 本身）。
+fn existing_output(dest: &Path, volume_size: u64) -> Option<PathBuf> {
+    let first = PathBuf::from(format!("{}.001", dest.to_string_lossy()));
+    [(volume_size > 0).then_some(first), Some(dest.to_path_buf())].into_iter().flatten().find(|p| p.exists())
 }
 
 pub fn open(

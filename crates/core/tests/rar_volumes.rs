@@ -1,4 +1,4 @@
-use origami_core::extract::{extract, ExtractOptions};
+use origami_core::extract::{extract, ConflictAction, ExtractOptions, OnConflict};
 use origami_core::Ctx;
 use origami_core::list::{list, ListOptions};
 use origami_core::preview::preview_entry;
@@ -72,6 +72,7 @@ fn native_rar_extracts_complete_content_from_every_volume() {
                 encoding: "auto".into(),
                 entries: Vec::new(),
                 smart: false,
+                on_conflict: OnConflict::Always(ConflictAction::Overwrite),
             };
             let dest = dir.path().join(format!("out-{part}"));
             extract(&ctx, &path, &dest, &opts).unwrap();
@@ -122,9 +123,42 @@ fn native_rar_reports_missing_last_volume_without_partial_success() {
         encoding: "auto".into(),
         entries: Vec::new(),
         smart: false,
+        on_conflict: OnConflict::Always(ConflictAction::Overwrite),
     };
     let dest = dir.path().join("out");
     let error = extract(&ctx, &path, &dest, &opts).unwrap_err().to_string();
     assert_eq!(error, "RAR_VOLUME_REQUIRED");
     assert!(!dest.join(ENTRY).exists());
+}
+
+/// 重名时按策略处理；旁边不残留临时目录。
+#[test]
+fn native_rar_respects_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    write_parts(dir.path(), &[1, 2, 3], false);
+    let renamed = "LibarchiveAddingTest (1).html";
+    for (action, files) in [
+        (ConflictAction::Skip, vec![(ENTRY, false)]),
+        (ConflictAction::Rename, vec![(renamed, true), (ENTRY, false)]),
+        (ConflictAction::Overwrite, vec![(ENTRY, true)]),
+    ] {
+        let out = dir.path().join(format!("{action:?}"));
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join(ENTRY), "precious").unwrap();
+        let opts = ExtractOptions {
+            job_id: "rar-conflict".into(),
+            password: None,
+            fallback_passwords: LazyPasswords::none(),
+            encoding: "auto".into(),
+            entries: Vec::new(),
+            smart: false,
+            on_conflict: OnConflict::Always(action),
+        };
+        extract(&Ctx::silent(), &part_path(dir.path(), 1, false), &out, &opts).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), files.len(), "{action:?}");
+        for (name, extracted) in files {
+            let data = std::fs::read(out.join(name)).unwrap();
+            assert_eq!(data.len(), if extracted { 20111 } else { 8 }, "{action:?} {name}");
+        }
+    }
 }

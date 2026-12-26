@@ -1,5 +1,5 @@
 use origami_core::create::{create, CreateOptions};
-use origami_core::extract::{extract, test_archive, ExtractOptions};
+use origami_core::extract::{extract, test_archive, ConflictAction, ConflictReply, ExtractOptions, OnConflict};
 use origami_core::list::{list, ListOptions};
 use origami_core::{CancelToken, Ctx, LazyPasswords, NoProgress, Progress};
 use std::fs;
@@ -56,6 +56,7 @@ fn extract_opts(password: Option<&str>, smart: bool) -> ExtractOptions {
         encoding: "auto".into(),
         entries: vec![],
         smart,
+        on_conflict: OnConflict::Always(ConflictAction::Overwrite),
     }
 }
 
@@ -790,8 +791,7 @@ fn zip_writes_local_dos_time() {
     });
 }
 
-/// 手工拼一个最小的 RAR4（单文件、仅存储），以便指定任意 DOS 时间。
-#[cfg(unix)]
+/// 手工拼一个最小的 RAR4（单文件、仅存储），可指定任意 DOS 时间。
 fn write_rar4(dest: &Path, name: &str, (y, mo, d, h, mi, s): DosDigits, data: &[u8]) {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = flate2::Crc::new();
@@ -1002,12 +1002,22 @@ fn zip_edit_keeps_zipcrypto() {
     w.finish().unwrap();
 
     let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
-    add_files(&ctx(), &dest, &[added], "", &edit_opts()).unwrap();
+    // 加密包里添加文件必须给出正确的密码，否则新文件会以明文混进去。
+    let before = fs::read(&dest).unwrap();
+    for password in [None, Some("wrong".to_string())] {
+        let opts = origami_core::edit::EditOptions { password, ..edit_opts() };
+        let err = add_files(&ctx(), &dest, std::slice::from_ref(&added), "", &opts).unwrap_err();
+        assert!(err.is_password_required(), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), before);
+    }
+    let opts = origami_core::edit::EditOptions { password: Some("pw".into()), ..edit_opts() };
+    add_files(&ctx(), &dest, &[added], "", &opts).unwrap();
+    // 删除不涉及内容，不需要密码。
     remove_entries(&ctx(), &dest, &["b.txt".into()], &edit_opts()).unwrap();
 
     let info = list(&dest, &list_opts(None)).unwrap();
     let flags: Vec<_> = info.entries.iter().map(|e| (e.path.as_str(), e.encrypted)).collect();
-    assert_eq!(flags, [("a.txt", true), ("new.txt", false)]);
+    assert_eq!(flags, [("a.txt", true), ("new.txt", true)]);
     test_archive(&ctx(), &dest, "t", Some("pw".into()), LazyPasswords::none()).unwrap();
     let out = tmp.path().join("out");
     extract(&ctx(), &dest, &out, &extract_opts(Some("pw"), false)).unwrap();
@@ -1094,4 +1104,609 @@ fn zip_edit_refuses_untrustworthy_sizes() {
     assert_eq!(fs::read(&dest).unwrap(), before);
     // 临时文件也应清理掉，目录里只剩归档与待添加的文件。
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+// ---------------- 不丢数据、不越界 ----------------
+
+/// 目录里的文件名（不含子目录内容），用来确认没有残留临时文件。
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// 汇报到第一次进度就取消的上下文。
+fn cancelling_ctx() -> Ctx {
+    let token = CancelToken::new();
+    let t = token.clone();
+    Ctx::new(Arc::new(move |_: &Progress| t.cancel()), token)
+}
+
+const FORMATS: [&str; 6] = ["zip", "7z", "tar", "tar.gz", "tar.xz", "tar.zst"];
+
+#[test]
+fn failed_create_keeps_existing_archive() {
+    for format in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("big.bin");
+        fs::write(&src, vec![7u8; 3 << 20]).unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let dest = out.join("a.bin");
+        fs::write(&dest, "old archive").unwrap();
+        let sources = [src.to_string_lossy().to_string()];
+
+        let err = create(&cancelling_ctx(), &dest, &sources, &create_opts(format, None)).unwrap_err();
+        assert!(err.is_cancelled(), "{format}: {err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"old archive", "{format}");
+        assert_eq!(names_in(&out), ["a.bin"], "{format}");
+
+        create(&ctx(), &dest, &sources, &create_opts(format, None)).unwrap();
+        assert_ne!(fs::read(&dest).unwrap(), b"old archive", "{format}");
+        assert_eq!(names_in(&out), ["a.bin"], "{format}");
+    }
+}
+
+#[test]
+fn failed_split_keeps_existing_volumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("big.bin");
+    fs::write(&src, vec![7u8; 300 * 1024]).unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    for n in ["a.tar.001", "a.tar.002"] {
+        fs::write(out.join(n), n).unwrap();
+    }
+    let mut opts = create_opts("tar", None);
+    opts.volume_size = 64 * 1024;
+    let sources = [src.to_string_lossy().to_string()];
+
+    // 到切分阶段（进度里出现分卷名）才取消。
+    let token = CancelToken::new();
+    let t = token.clone();
+    let sink = move |p: &Progress| {
+        if p.file.contains(".tar.00") {
+            t.cancel();
+        }
+    };
+    let err = create(&Ctx::new(Arc::new(sink), token), &out.join("a.tar"), &sources, &opts).unwrap_err();
+    assert!(err.is_cancelled(), "{err}");
+    assert_eq!(names_in(&out), ["a.tar.001", "a.tar.002"]);
+    assert_eq!(fs::read(out.join("a.tar.001")).unwrap(), b"a.tar.001");
+
+    create(&ctx(), &out.join("a.tar"), &sources, &opts).unwrap();
+    let names = names_in(&out);
+    assert!(names.len() >= 5 && names.iter().all(|n| n.starts_with("a.tar.00")), "{names:?}");
+    test_archive(&ctx(), &out.join("a.tar.001"), "t", None, LazyPasswords::none()).unwrap();
+}
+
+/// 每种格式都打一个 `f.txt`（内容 `new`），并放好同名的旧文件。
+fn conflict_setup(dir: &Path, format: &str) -> (PathBuf, PathBuf) {
+    let src = dir.join("f.txt");
+    fs::write(&src, "new").unwrap();
+    let archive = dir.join(format!("a.{format}"));
+    create(&ctx(), &archive, &[src.to_string_lossy().to_string()], &create_opts(format, None)).unwrap();
+    let out = dir.join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("f.txt"), "precious").unwrap();
+    (archive, out)
+}
+
+#[test]
+fn extract_conflict_policies() {
+    for format in FORMATS {
+        for (action, expected) in [
+            (ConflictAction::Skip, vec![("f.txt", "precious")]),
+            (ConflictAction::Rename, vec![("f (1).txt", "new"), ("f.txt", "precious")]),
+            (ConflictAction::Overwrite, vec![("f.txt", "new")]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (archive, out) = conflict_setup(tmp.path(), format);
+            let mut opts = extract_opts(None, false);
+            opts.on_conflict = OnConflict::Always(action);
+            extract(&ctx(), &archive, &out, &opts).unwrap();
+            let names: Vec<&str> = expected.iter().map(|e| e.0).collect();
+            assert_eq!(names_in(&out), names, "{format} {action:?}");
+            for (name, content) in expected {
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), content, "{format} {action:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn extract_conflict_asks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("d");
+    fs::create_dir(&root).unwrap();
+    for i in 0..4 {
+        fs::write(root.join(format!("{i}.txt")), "new").unwrap();
+    }
+    let archive = tmp.path().join("a.zip");
+    create(&ctx(), &archive, &[root.to_string_lossy().to_string()], &create_opts("zip", None)).unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir_all(out.join("d")).unwrap();
+    for i in 0..4 {
+        fs::write(out.join(format!("d/{i}.txt")), "old!").unwrap();
+    }
+
+    // 第一个单独跳过，第二个起全部覆盖：只问两次。
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let mut opts = extract_opts(None, false);
+    opts.on_conflict = OnConflict::Ask(Arc::new(move |c| {
+        let mut log = log.lock().unwrap();
+        log.push((c.path.clone(), c.existing_size, c.new_size));
+        Some(match log.len() {
+            1 => ConflictReply { action: ConflictAction::Skip, apply_to_all: false },
+            _ => ConflictReply { action: ConflictAction::Overwrite, apply_to_all: true },
+        })
+    }));
+    extract(&ctx(), &archive, &out, &opts).unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!((asked[0].1, asked[0].2), (4, Some(3)));
+    let kept = (0..4).filter(|i| fs::read_to_string(out.join(format!("d/{i}.txt"))).unwrap() == "old!").count();
+    assert_eq!(kept, 1);
+    assert_eq!(fs::read_to_string(&asked[0].0).unwrap(), "old!");
+
+    // 不回答 = 取消，剩下的都不动。
+    fs::write(out.join("d/0.txt"), "old!").unwrap();
+    opts.on_conflict = OnConflict::Ask(Arc::new(|_| None));
+    assert!(extract(&ctx(), &archive, &out, &opts).unwrap_err().is_cancelled());
+    assert_eq!(fs::read_to_string(out.join("d/0.txt")).unwrap(), "old!");
+}
+
+#[test]
+fn interrupted_extract_leaves_no_partial_file() {
+    for format in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("big.bin");
+        // 不可压缩的数据，压缩格式也要多次读取才能解完。
+        let mut x = 1u32;
+        let data: Vec<u8> = (0..4 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        fs::write(&src, data).unwrap();
+        let archive = tmp.path().join(format!("a.{format}"));
+        create(&ctx(), &archive, &[src.to_string_lossy().to_string()], &create_opts(format, None)).unwrap();
+        for old in [None, Some("precious")] {
+            let out = tmp.path().join(format!("out-{}", old.is_some()));
+            fs::create_dir(&out).unwrap();
+            if let Some(old) = old {
+                fs::write(out.join("big.bin"), old).unwrap();
+            }
+            let err = extract(&cancelling_ctx(), &archive, &out, &extract_opts(None, false)).unwrap_err();
+            assert!(err.is_cancelled(), "{format}: {err}");
+            match old {
+                None => assert!(names_in(&out).is_empty(), "{format}: {:?}", names_in(&out)),
+                Some(old) => {
+                    assert_eq!(names_in(&out), ["big.bin"], "{format}");
+                    assert_eq!(fs::read_to_string(out.join("big.bin")).unwrap(), old, "{format}");
+                }
+            }
+        }
+    }
+}
+
+/// 归档里先放一个指向外面的链接，再经由它写文件。
+fn link_escape_archives(dir: &Path, outside: &Path) -> Vec<PathBuf> {
+    use std::io::Write;
+    let target = outside.to_string_lossy().to_string();
+    let zip_path = dir.join("evil.zip");
+    let mut w = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    w.start_file("ok.txt", o).unwrap();
+    w.write_all(b"ok").unwrap();
+    w.add_symlink("esc", &target, o).unwrap();
+    w.start_file("esc/pwned.txt", o).unwrap();
+    w.write_all(b"pwned").unwrap();
+    w.finish().unwrap();
+
+    let tar_path = dir.join("evil.tar");
+    let mut b = tar::Builder::new(fs::File::create(&tar_path).unwrap());
+    let file = |b: &mut tar::Builder<fs::File>, name: &str, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, name, data).unwrap();
+    };
+    file(&mut b, "ok.txt", b"ok");
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_size(0);
+    b.append_link(&mut h, "esc", &target).unwrap();
+    file(&mut b, "esc/pwned.txt", b"pwned");
+    b.into_inner().unwrap();
+    vec![zip_path, tar_path]
+}
+
+#[test]
+fn links_cannot_escape_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    for archive in link_escape_archives(tmp.path(), &outside) {
+        let out = tmp.path().join(format!("out-{}", archive.extension().unwrap().to_string_lossy()));
+        let err = extract(&ctx(), &archive, &out, &extract_opts(None, false)).unwrap_err();
+        assert!(matches!(&err, origami_core::Error::UnsafeLinks(v) if v == &["esc"]), "{err}");
+        assert!(names_in(&outside).is_empty(), "{}", archive.display());
+        // 其余内容照常解出，链接位置是真实目录。
+        assert_eq!(fs::read_to_string(out.join("ok.txt")).unwrap(), "ok");
+        assert!(!out.join("esc").is_symlink());
+    }
+}
+
+/// 目标目录里原有的目录链接也不能经由它写出去。
+#[test]
+fn existing_link_is_not_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, out.join("数据目录")).unwrap();
+    // 联接点不需要特权，和符号链接一样会把写入带到别处。
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([out.join("数据目录"), outside.clone()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let sources = make_sources(tmp.path());
+    for format in ["zip", "7z", "tar"] {
+        let archive = tmp.path().join(format!("a.{format}"));
+        create(&ctx(), &archive, &sources, &create_opts(format, None)).unwrap();
+        let err = extract(&ctx(), &archive, &out, &extract_opts(None, false)).unwrap_err();
+        assert!(err.to_string().contains("链接"), "{format}: {err}");
+        assert!(names_in(&outside).is_empty(), "{format}");
+    }
+}
+
+#[test]
+fn unsafe_names_stay_inside() {
+    use origami_core::sanitize_rel_path as clean;
+    assert_eq!(clean("../../a/./b"), Some(Path::new("a").join("b")));
+    assert_eq!(clean("/etc/passwd"), Some(Path::new("etc").join("passwd")));
+    assert_eq!(clean(".."), None);
+    assert_eq!(clean("./"), None);
+    #[cfg(windows)]
+    for (name, want) in [
+        ("C:\\Windows\\x", "Windows\\x"),
+        ("a/C:/Windows/x", "a\\C_\\Windows\\x"),
+        ("a.txt:Zone.Identifier", "a.txt_Zone.Identifier"),
+        ("what?.txt", "what_.txt"),
+        ("dir. /nul.txt", "dir__\\_nul.txt"),
+        ("COM1", "_COM1"),
+        ("COMMON", "COMMON"),
+        ("\\\\host\\share\\x", "host\\share\\x"),
+    ] {
+        assert_eq!(clean(name), Some(PathBuf::from(want)), "{name}");
+    }
+}
+
+/// 固实 7z 里只取后面的文件：前面跳过的内容要读掉，位置才对。
+#[test]
+fn solid_7z_selective_extract_and_preview() {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, SourceReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("solid.7z");
+    let names = ["a.txt", "b.txt", "c.txt"];
+    let mut w = ArchiveWriter::create(&archive).unwrap();
+    w.push_archive_entries(
+        names.iter().map(|n| ArchiveEntry::new_file(n)).collect(),
+        names.iter().map(|n| SourceReader::new(std::io::Cursor::new(n.repeat(1000)))).collect(),
+    )
+    .unwrap();
+    w.finish().unwrap();
+
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("b.txt"), "precious").unwrap();
+    let mut opts = extract_opts(None, false);
+    opts.entries = vec!["b.txt".into(), "c.txt".into()];
+    opts.on_conflict = OnConflict::Always(ConflictAction::Skip);
+    extract(&ctx(), &archive, &out, &opts).unwrap();
+    assert_eq!(names_in(&out), ["b.txt", "c.txt"]);
+    assert_eq!(fs::read_to_string(out.join("b.txt")).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(out.join("c.txt")).unwrap(), "c.txt".repeat(1000));
+
+    let p = origami_core::preview::preview_entry(&archive, "c.txt", None, LazyPasswords::none(), "auto").unwrap();
+    assert_eq!(p.text.unwrap(), "c.txt".repeat(1000));
+}
+
+/// 硬链接：内容一致；目标被改名时也跟着走。
+#[test]
+fn tar_hard_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("h.tar");
+    let mut b = tar::Builder::new(fs::File::create(&archive).unwrap());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(4);
+    h.set_mode(0o644);
+    b.append_data(&mut h, "./a.txt", &b"data"[..]).unwrap();
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Link);
+    h.set_size(0);
+    b.append_link(&mut h, "sub/b.txt", "a.txt").unwrap();
+    b.into_inner().unwrap();
+    let out = tmp.path().join("out");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("a.txt"), "precious").unwrap();
+    let mut opts = extract_opts(None, false);
+    opts.on_conflict = OnConflict::Always(ConflictAction::Rename);
+    extract(&ctx(), &archive, &out, &opts).unwrap();
+    assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(out.join("a (1).txt")).unwrap(), "data");
+    assert_eq!(fs::read_to_string(out.join("sub/b.txt")).unwrap(), "data");
+}
+
+/// 编辑 7z / TAR 时，凡是不能原样保留的条目都要报错，原归档不动、旁边不留临时文件。
+#[test]
+fn rebuild_edit_refuses_lossy_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    let archive = dir.join("a.tar");
+    let mut b = tar::Builder::new(fs::File::create(&archive).unwrap());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(4);
+    h.as_gnu_mut().unwrap().name[..8].copy_from_slice(b"../x.txt");
+    h.set_cksum();
+    b.append(&h, &b"data"[..]).unwrap();
+    b.into_inner().unwrap();
+    let before = fs::read(&archive).unwrap();
+    let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+    let err = origami_core::edit::add_files(&ctx(), &archive, &[added], "", &edit_opts()).unwrap_err();
+    assert!(err.to_string().contains("../x.txt"), "{err}");
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    assert_eq!(names_in(&dir), ["a.tar"]);
+}
+
+/// “来自网络”标记传给解出的文件；编辑归档后标记仍在。
+#[cfg(windows)]
+#[test]
+fn zone_identifier_is_propagated() {
+    let zone = |p: &Path| fs::read_to_string(format!("{}:Zone.Identifier", p.display())).ok();
+    let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    for format in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = write_with_mtime(&tmp.path().join("f.txt"), WINTER);
+        let archive = tmp.path().join(format!("a.{format}"));
+        create(&ctx(), &archive, &[src], &create_opts(format, None)).unwrap();
+        extract(&ctx(), &archive, &tmp.path().join("local"), &extract_opts(None, false)).unwrap();
+        assert_eq!(zone(&tmp.path().join("local/f.txt")), None, "{format}");
+
+        fs::write(format!("{}:Zone.Identifier", archive.display()), mark).unwrap();
+        let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+        origami_core::edit::add_files(&ctx(), &archive, &[added], "", &edit_opts()).unwrap();
+        assert_eq!(zone(&archive).as_deref(), Some(mark), "{format}");
+        let out = tmp.path().join("out");
+        extract(&ctx(), &archive, &out, &extract_opts(None, false)).unwrap();
+        assert_eq!(zone(&out.join("f.txt")).as_deref(), Some(mark), "{format}");
+        assert_eq!(file_mtime(&out.join("f.txt")), WINTER, "{format}");
+    }
+}
+
+fn lazy(passwords: &[&str]) -> LazyPasswords {
+    let passwords: Vec<String> = passwords.iter().map(|p| p.to_string()).collect();
+    LazyPasswords::new(move || passwords.clone())
+}
+
+/// 加密归档的内容只能用 `right` 解开：不给密码、给错密码都要求输入密码，且不留下文件；
+/// 已存密码里排在前面的错误密码不影响后面的正确密码。
+fn assert_needs_password(archive: &Path, entry: &str, wrong: &str, right: &str, content: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let preview = |password: Option<&str>, saved: LazyPasswords| {
+        origami_core::preview::preview_entry(archive, entry, password.map(String::from), saved, "auto")
+    };
+    for password in [None, Some(wrong)] {
+        let err = extract(&ctx(), archive, &out, &extract_opts(password, false)).unwrap_err();
+        assert!(err.is_password_required(), "extract {password:?}: {err:#}");
+        assert!(!out.exists() || names_in(&out).is_empty(), "extract {password:?}");
+        let err = test_archive(&ctx(), archive, "t", password.map(String::from), LazyPasswords::none()).unwrap_err();
+        assert!(err.is_password_required(), "test {password:?}: {err:#}");
+        let err = preview(password, LazyPasswords::none()).err().unwrap();
+        assert!(err.is_password_required(), "preview {password:?}: {err:#}");
+    }
+    let saved = lazy(&[wrong, right]);
+    let mut opts = extract_opts(None, false);
+    opts.fallback_passwords = saved.clone();
+    extract(&ctx(), archive, &out, &opts).unwrap();
+    assert_eq!(fs::read_to_string(out.join(entry)).unwrap(), content);
+    test_archive(&ctx(), archive, "t", None, saved.clone()).unwrap();
+    assert_eq!(preview(None, saved).unwrap().text.unwrap(), content);
+}
+
+/// 写一个只加密内容、不加密文件名的 7z（7-Zip 的默认方式）。
+fn write_7z_plain_header(dest: &Path, method: sevenz_rust2::EncoderMethod, solid: bool, names: &[&str]) {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password, SourceReader};
+    let mut w = ArchiveWriter::create(dest).unwrap();
+    w.set_content_methods(vec![AesEncoderOptions::new(Password::from("right")).into(), method.into()]);
+    w.set_encrypt_header(false);
+    let reader = |n: &str| std::io::Cursor::new(n.repeat(1000));
+    if solid {
+        w.push_archive_entries(
+            names.iter().map(|n| ArchiveEntry::new_file(n)).collect(),
+            names.iter().map(|n| SourceReader::new(reader(n))).collect(),
+        )
+        .unwrap();
+    } else {
+        for n in names {
+            w.push_archive_entry(ArchiveEntry::new_file(n), Some(reader(n))).unwrap();
+        }
+    }
+    w.finish().unwrap();
+}
+
+#[test]
+fn sevenz_with_plain_header_asks_for_password() {
+    use sevenz_rust2::EncoderMethod;
+    for (method, solid) in [(EncoderMethod::LZMA2, false), (EncoderMethod::LZMA2, true), (EncoderMethod::COPY, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("a.7z");
+        write_7z_plain_header(&archive, method, solid, &["a.txt", "b.txt", "c.txt"]);
+        // 文件名没加密，不给密码也能列出。
+        let info = list(&archive, &list_opts(None)).unwrap();
+        assert!(info.has_encrypted && info.entries.iter().all(|e| e.encrypted));
+        assert_needs_password(&archive, "b.txt", "wrong", "right", &"b.txt".repeat(1000));
+    }
+}
+
+/// 损坏的 7z 不是密码问题，不该让用户输入密码。
+#[test]
+fn damaged_7z_is_not_a_password_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sources = make_sources(tmp.path());
+    let archive = tmp.path().join("a.7z");
+    create(&ctx(), &archive, &sources, &create_opts("7z", None)).unwrap();
+    let mut bytes = fs::read(&archive).unwrap();
+    let half = bytes.len() / 2;
+    bytes.truncate(half);
+    fs::write(&archive, bytes).unwrap();
+    let err = extract(&ctx(), &archive, &tmp.path().join("out"), &extract_opts(None, false)).unwrap_err();
+    assert!(!err.is_password_required(), "{err:#}");
+}
+
+/// ZipCrypto 的密码校验只有 1 字节：碰巧通过校验的错误密码也要识别出来。
+#[test]
+fn zipcrypto_false_positive_is_rejected() {
+    use std::io::Write;
+    use zip::unstable::write::FileOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("enc.zip");
+    let content = "zipcrypto ".repeat(500);
+    let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    let opts = zip::write::SimpleFileOptions::default().with_deprecated_encryption(b"right").unwrap();
+    w.start_file("a.txt", opts).unwrap();
+    w.write_all(content.as_bytes()).unwrap();
+    w.finish().unwrap();
+
+    let mut zip = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let lucky = (0..).map(|i| format!("wrong{i}")).find(|p| zip.by_index_decrypt(0, p.as_bytes()).is_ok()).unwrap();
+    assert_needs_password(&archive, "a.txt", &lucky, "right", &content);
+}
+
+/// RAR4 没有密码校验值，密码不对时 unrar 报的是数据损坏。
+#[test]
+fn rar4_wrong_password_is_recognised() {
+    // 手工生成：secret.txt，仅存储，RAR 2.9 加密，密码 right。
+    const HEX: &str = "526172211a0700cf907300000d00000000000000c21b740484320020000000110000000\
+3cd170ca10060215a1d300a00a48100007365637265742e7478746f726967616d69217cae2311e7b15afd4b70099663bf082\
+013fd9c97f30afb30ab7c950b917e282dc43d7b00400700";
+    let bytes: Vec<u8> = (0..HEX.len()).step_by(2).map(|i| u8::from_str_radix(&HEX[i..i + 2], 16).unwrap()).collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("a.rar");
+    fs::write(&archive, &bytes).unwrap();
+    assert_needs_password(&archive, "secret.txt", "wrong", "right", "rar4 secret text\n");
+}
+
+/// 单个大文件的 RAR 解到一半也能取消，且逐块汇报。
+#[test]
+fn rar_reports_blocks_and_cancels_within_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = tmp.path().join("big.rar");
+    let size = 6 * 1024 * 1024;
+    write_rar4(&archive, "big.bin", (2024, 1, 2, 3, 4, 6), &vec![7u8; size]);
+
+    let open = || unrar::Archive::new(&archive).open_for_processing().unwrap().read_header().unwrap().unwrap();
+    let (mut blocks, mut total) = (0, 0);
+    open()
+        .test_with(&mut |n| {
+            blocks += 1;
+            total += n;
+            true
+        })
+        .unwrap();
+    assert!(blocks > 1);
+    assert_eq!(total, size);
+    let mut blocks = 0;
+    let stopped = open().test_with(&mut |_| {
+        blocks += 1;
+        false
+    });
+    assert!(stopped.is_err());
+    assert_eq!(blocks, 1);
+
+    let out = tmp.path().join("out");
+    let err = extract(&cancelling_ctx(), &archive, &out, &extract_opts(None, false)).unwrap_err();
+    assert!(err.is_cancelled(), "{err:#}");
+    assert_eq!(names_in(&out), [""; 0]);
+    let err = test_archive(&cancelling_ctx(), &archive, "t", None, LazyPasswords::none()).unwrap_err();
+    assert!(err.is_cancelled(), "{err:#}");
+    extract(&ctx(), &archive, &out, &extract_opts(None, false)).unwrap();
+    assert_eq!(fs::metadata(out.join("big.bin")).unwrap().len(), size as u64);
+}
+
+/// `tar -C dist -cf site.tar .` 打的包：条目都以 `./` 开头，顶层有多项时仍要套一层文件夹。
+#[test]
+fn smart_extract_ignores_dot_segments() {
+    let build = |dest: &Path, names: &[&str]| {
+        let mut b = tar::Builder::new(fs::File::create(dest).unwrap());
+        for name in names {
+            let mut h = tar::Header::new_gnu();
+            let dir = name.ends_with('/');
+            h.set_entry_type(if dir { tar::EntryType::Directory } else { tar::EntryType::Regular });
+            h.set_size(if dir { 0 } else { 4 });
+            h.set_mode(if dir { 0o755 } else { 0o644 });
+            h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_cksum();
+            b.append(&h, if dir { &b""[..] } else { &b"data"[..] }).unwrap();
+        }
+        b.into_inner().unwrap();
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let many = tmp.path().join("site.tar");
+    build(&many, &["./", "./index.html", "./css/", "./css/a.css"]);
+    let out = tmp.path().join("many");
+    extract(&ctx(), &many, &out, &extract_opts(None, true)).unwrap();
+    assert_eq!(names_in(&out), ["site"]);
+    assert_eq!(names_in(&out.join("site")), ["css", "index.html"]);
+
+    let one = tmp.path().join("one.tar");
+    build(&one, &["./", "./css/", "./css/a.css"]);
+    let out = tmp.path().join("one");
+    extract(&ctx(), &one, &out, &extract_opts(None, true)).unwrap();
+    assert_eq!(names_in(&out), ["css"]);
+}
+
+/// 7z 保留符号链接与权限；经编辑重新打包后仍在。
+#[cfg(unix)]
+#[test]
+fn sevenz_keeps_links_and_modes() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("app");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("run"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("data"), "data").unwrap();
+    fs::set_permissions(root.join("data"), fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("run", root.join("link")).unwrap();
+    fs::create_dir(root.join("private")).unwrap();
+    fs::set_permissions(root.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let archive = tmp.path().join("app.7z");
+    create(&ctx(), &archive, &[root.to_string_lossy().into_owned()], &create_opts("7z", None)).unwrap();
+    let check = |out: &Path| {
+        extract(&ctx(), &archive, out, &extract_opts(None, false)).unwrap();
+        let mode = |n: &str| fs::symlink_metadata(out.join("app").join(n)).unwrap().permissions().mode() & 0o777;
+        assert_eq!([mode("run"), mode("data"), mode("private")], [0o755, 0o640, 0o700]);
+        assert_eq!(fs::read_link(out.join("app/link")).unwrap(), Path::new("run"));
+    };
+    check(&tmp.path().join("out1"));
+    let added = write_with_mtime(&tmp.path().join("new.txt"), WINTER);
+    origami_core::edit::add_files(&ctx(), &archive, &[added], "", &edit_opts()).unwrap();
+    check(&tmp.path().join("out2"));
 }

@@ -128,6 +128,9 @@ pub fn explain_error(message: &str) -> String {
     if let Some(rest) = message.strip_prefix("MISSING_VOLUMES:") {
         return tr_with("app.error.reason.missingVolumes", &[("names", rest.trim().to_string())]);
     }
+    if let Some(rest) = message.strip_prefix("UNSAFE_LINKS:") {
+        return tr_with("app.error.reason.unsafeLinks", &[("names", rest.trim().to_string())]);
+    }
     match message {
         "SPANNED_ZIP_UNSUPPORTED" => tr("app.error.reason.spannedZip"),
         "RAR_VOLUME_REQUIRED" => tr("app.error.reason.rarVolumeRequired"),
