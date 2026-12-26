@@ -2,6 +2,7 @@
 name = "origami-core"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 description = "Origami 的归档引擎：格式识别、列表、解压、压缩、编辑、预览与分卷处理，不依赖任何 UI 框架"
 publish = false
 # 工作区根在 crates/gpui-app/Cargo.toml，共用 Cargo.lock 与 target/。
@@ -11,25 +12,24 @@ workspace = "../gpui-app"
 name = "origami_core"
 
 [dependencies]
-anyhow = "1.0.102"
-base64 = "0.22.1"
+anyhow = "1.0.105"
+base64 = "0.23.1"
 bzip2 = "0.6.1"
 chardetng = "1.0.0"
 # 读取本地时区（ZIP / RAR 的 DOS 时间）；`time` 在多线程进程里读不到，见 src/dostime.rs
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-encoding_rs = "0.8.35"
-filetime = "0.2.29"
-flate2 = "1.1.9"
-liblzma = { version = "0.4.6", features = ["parallel"] }
-serde = { version = "1.0.228", features = ["derive"] }
-sevenz-rust2 = { version = "0.21.0", features = ["compress", "aes256", "zstd", "deflate", "lz4", "brotli"] }
-tar = "0.4.46"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+encoding_rs = "0.8.44"
+flate2 = "1.1.11"
+liblzma = { version = "0.4.9", features = ["parallel"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sevenz-rust2 = { version = "0.30.0", features = ["compress", "aes256", "zstd", "deflate", "lz4", "brotli"] }
+tar = "0.4.47"
 tempfile = "3.27.0"
-thiserror = "2.0.18"
+thiserror = "2.0.24"
 unrar = "0.5.8"
-walkdir = "2.5.0"
-zip = { version = "8.6.0", features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "ppmd", "time"] }
-zstd = { version = "0.13.3", features = ["zstdmt"] }
+walkdir = "3.1.1"
+zip = { version = "9.10.1", features = ["aes-crypto", "deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "ppmd", "time"] }
+zstd = { version = "0.14.6", features = ["zstdmt"] }
 
 # 读写隔离属性（com.apple.quarantine），见 src/output.rs
 [target.'cfg(target_os = "macos")'.dependencies]

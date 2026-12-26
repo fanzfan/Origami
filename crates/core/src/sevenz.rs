@@ -7,7 +7,7 @@ use crate::passwords::{attempts, LazyPasswords, WatchedReader};
 use crate::progress::CancelToken;
 use crate::volume::{self, VolumeReader};
 use crate::Error;
-use sevenz_rust2::{Archive, ArchiveEntry, Block, BlockDecoder, EncoderMethod, Password};
+use sevenz_rust2::{Archive, ArchiveEntry, Block, BlockDecoder, EncoderMethod, NtTime, Password};
 use std::io::Read;
 use std::path::Path;
 
@@ -16,6 +16,7 @@ const PROBE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// 7z 属性高 16 位是 Unix 模式的标志（p7zip 与 7-Zip 的约定）。
 const UNIX_EXTENSION: u32 = 0x8000;
+const ARCHIVE: u32 = 0x20;
 const DIRECTORY: u32 = 0x10;
 const S_IFMT: u32 = 0o170000;
 const S_IFLNK: u32 = 0o120000;
@@ -66,16 +67,40 @@ pub(crate) fn is_symlink(entry: &ArchiveEntry) -> bool {
     unix_mode(entry).is_some_and(|m| m & S_IFMT == S_IFLNK)
 }
 
-/// 把 Unix 模式记入条目；`mode` 为 None（Windows 上没有权限位）时只标明链接。
-pub(crate) fn set_unix_mode(entry: &mut ArchiveEntry, symlink: bool, mode: Option<u32>) {
+/// 为磁盘上的文件、目录或链接新建条目。
+///
+/// 每种可选字段（时间、属性）都必须所有条目一起写：只有部分条目带某个字段时，libarchive
+/// （macOS 归档实用工具、Windows 资源管理器）会报归档损坏。所以和 7-Zip 默认一样只写修改时间和
+/// 属性，不写创建、访问时间：有的文件系统取不到它们。
+pub(crate) fn new_entry(path: &Path, name: &str, symlink: bool, mode: Option<u32>) -> ArchiveEntry {
+    let mut entry = if symlink {
+        ArchiveEntry::new_file(name)
+    } else {
+        ArchiveEntry::from_path(path, name.to_string())
+    };
+    entry.has_creation_date = false;
+    entry.has_access_date = false;
+    let modified = std::fs::symlink_metadata(path).and_then(|m| m.modified()).ok();
+    entry.last_modified_date = modified.and_then(|t| NtTime::try_from(t).ok()).unwrap_or(NtTime::UNIX_EPOCH);
+    entry.has_last_modified_date = true;
+    set_attributes(&mut entry, symlink, mode);
+    entry
+}
+
+/// 给条目写属性：有 `mode` 时记录 Unix 模式；为 None（Windows 上没有权限位）时，链接仍标明
+/// 类型，其余只写普通的 Windows 属性。
+pub(crate) fn set_attributes(entry: &mut ArchiveEntry, symlink: bool, mode: Option<u32>) {
     let kind = match (symlink, entry.is_directory) {
         (true, _) => S_IFLNK,
         (_, true) => S_IFDIR,
         _ => S_IFREG,
     };
-    let Some(mode) = mode.or(symlink.then_some(0o777)) else { return };
-    let dir = if entry.is_directory { DIRECTORY } else { 0 };
     entry.has_windows_attributes = true;
+    let Some(mode) = mode.or(symlink.then_some(0o777)) else {
+        entry.windows_attributes = if entry.is_directory { DIRECTORY } else { ARCHIVE };
+        return;
+    };
+    let dir = if entry.is_directory { DIRECTORY } else { 0 };
     entry.windows_attributes = (kind | mode & 0o7777) << 16 | UNIX_EXTENSION | dir;
 }
 
@@ -246,19 +271,20 @@ mod tests {
     fn unix_mode_round_trips_through_attributes() {
         let mut file = ArchiveEntry::new_file("run");
         assert_eq!(unix_mode(&file), None);
-        set_unix_mode(&mut file, false, None);
-        assert!(!file.has_windows_attributes);
-        set_unix_mode(&mut file, false, Some(0o755));
+        set_attributes(&mut file, false, None);
+        assert!(file.has_windows_attributes);
+        assert_eq!((file.windows_attributes, unix_mode(&file)), (0x20, None));
+        set_attributes(&mut file, false, Some(0o755));
         assert_eq!(file.windows_attributes, 0x81ED_8000);
         assert!(!is_symlink(&file));
 
         let mut dir = ArchiveEntry::new_directory("d");
-        set_unix_mode(&mut dir, false, Some(0o700));
+        set_attributes(&mut dir, false, Some(0o700));
         assert_eq!(dir.windows_attributes, 0x41C0_8010);
 
         // Windows 上没有权限位，仍要标明是链接。
         let mut link = ArchiveEntry::new_file("link");
-        set_unix_mode(&mut link, true, None);
+        set_attributes(&mut link, true, None);
         assert!(is_symlink(&link));
 
         // 普通的 Windows 属性不是 Unix 模式。
@@ -275,7 +301,7 @@ mod tests {
         let mut w = sevenz_rust2::ArchiveWriter::create(&archive).unwrap();
         for (name, content, symlink) in [("run", "data", false), ("link", "run", true), ("evil", "../../x", true)] {
             let mut entry = ArchiveEntry::new_file(name);
-            set_unix_mode(&mut entry, symlink, Some(0o755));
+            set_attributes(&mut entry, symlink, Some(0o755));
             w.push_archive_entry(entry, Some(content.as_bytes())).unwrap();
         }
         w.finish().unwrap();

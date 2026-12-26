@@ -507,10 +507,10 @@ fn zip_method(opts: &CreateOptions) -> zip::CompressionMethod {
 fn zip_options(
     f: &SourceFile,
     opts: &CreateOptions,
-) -> anyhow::Result<zip::write::FullFileOptions<'static>> {
+) -> anyhow::Result<zip::write::FullFileOptions<'static, 'static>> {
     use zip::write::FileOptions;
     let method = zip_method(opts);
-    let mut o: zip::write::FullFileOptions<'static> = FileOptions::default()
+    let mut o: zip::write::FullFileOptions<'static, 'static> = FileOptions::default()
         .compression_method(method)
         .unix_permissions(file_mode(&f.abs).unwrap_or(0o644))
         .large_file(true);
@@ -523,7 +523,7 @@ fn zip_options(
             o = o.last_modified_time(t);
         }
         if let Some(ut) = dostime::ut_field(secs) {
-            o.add_extra_data(dostime::UT_HEADER_ID, ut, false)?;
+            o.add_extra_field(dostime::UT_HEADER_ID, ut, false)?;
         }
     }
     Ok(o)
@@ -766,7 +766,7 @@ fn raw_copy_reader<W: Write + std::io::Seek, R: Read + std::io::Seek>(
     };
     let ar = zip::ZipArchive::new(reader)?;
     t.check()?;
-    // 不能用 raw_copy_file：它会丢弃扩展字段（UT 时间戳）。
+    // 不用 raw_copy_file：它按解析后的属性重建条目头，merge_archive 则原样保留扩展字段。
     w.merge_archive(ar)?;
     t.check()?;
     Ok(())
@@ -1007,8 +1007,8 @@ fn file_mode(p: &Path) -> Option<u32> {
 }
 
 fn file_mtime_unix(p: &Path) -> Option<i64> {
-    let meta = std::fs::metadata(p).ok()?;
-    Some(filetime::FileTime::from_last_modification_time(&meta).unix_seconds())
+    let modified = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(dostime::unix_seconds(modified))
 }
 
 // ---------------- 7Z ----------------
@@ -1051,26 +1051,16 @@ fn create_7z(
 
     for f in files {
         t.check()?;
+        let entry = sevenz::new_entry(&f.abs, &f.rel, f.is_symlink, file_mode(&f.abs));
         if f.is_dir {
-            let mut entry = ArchiveEntry::from_path(&f.abs, f.rel.clone());
-            sevenz::set_unix_mode(&mut entry, false, file_mode(&f.abs));
             w.push_archive_entry::<File>(entry, None)?;
         } else if f.is_symlink {
             // 7z 惯例：内容是链接目标，由属性里的 Unix 模式标明是链接。
             let target = std::fs::read_link(&f.abs)?;
             let data = target.to_string_lossy().into_owned().into_bytes();
-            let mut entry = ArchiveEntry::new_file(&f.rel);
-            let modified = std::fs::symlink_metadata(&f.abs).and_then(|m| m.modified()).ok();
-            if let Some(date) = modified.and_then(|t| NtTime::try_from(t).ok()) {
-                entry.last_modified_date = date;
-                entry.has_last_modified_date = true;
-            }
-            sevenz::set_unix_mode(&mut entry, true, file_mode(&f.abs));
             w.push_archive_entry(entry, Some(std::io::Cursor::new(data)))?;
         } else {
             t.set_file(&f.rel);
-            let mut entry = ArchiveEntry::from_path(&f.abs, f.rel.clone());
-            sevenz::set_unix_mode(&mut entry, false, file_mode(&f.abs));
             let file = CountingReader::new(File::open(&f.abs)?, t.clone());
             w.push_archive_entry(entry, Some(file))?;
         }

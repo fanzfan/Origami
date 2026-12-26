@@ -6,6 +6,7 @@
 //!   指向目标目录之外的不创建；
 //! - 来源标记：归档带“来自网络”标记时传给解出的文件。
 
+use crate::dostime;
 use crate::extract::Tracker;
 use crate::{sanitize_rel_path, Error};
 use anyhow::Context;
@@ -189,7 +190,7 @@ impl Output {
         let reply = ask(&Conflict {
             path: path.to_path_buf(),
             existing_size: existing.len(),
-            existing_mtime: existing.modified().ok().map(|t| filetime::FileTime::from_system_time(t).unix_seconds()),
+            existing_mtime: existing.modified().ok().map(dostime::unix_seconds),
             new_size: meta.size,
             new_mtime: meta.mtime,
         })
@@ -235,7 +236,7 @@ impl Output {
             self.link(name, target.to_string_lossy().replace('\\', "/"), meta.mtime);
             return Ok(());
         }
-        let mtime = Some(filetime::FileTime::from_last_modification_time(&found).unix_seconds());
+        let mtime = found.modified().ok().map(dostime::unix_seconds);
         self.apply(tmp, Meta { mtime, ..meta });
         std::fs::rename(tmp, &slot.path).with_context(|| format!("无法写入 {}", slot.path.display()))
     }
@@ -326,9 +327,8 @@ impl Output {
     #[cfg(unix)]
     fn make_link(&self, link: &Link, path: &Path) -> anyhow::Result<()> {
         std::os::unix::fs::symlink(&link.target, path).with_context(|| format!("无法创建链接 {}", path.display()))?;
-        if let Some(m) = link.mtime {
-            let t = filetime::FileTime::from_unix_time(m, 0);
-            let _ = filetime::set_symlink_file_times(path, t, t);
+        if let Some(modified) = link.mtime.and_then(dostime::system_time) {
+            let _ = std::fs::set_times_nofollow(path, std::fs::FileTimes::new().set_modified(modified));
         }
         Ok(())
     }
@@ -445,8 +445,8 @@ fn free_name(path: &Path) -> PathBuf {
 }
 
 fn set_mtime(path: &Path, mtime: Option<i64>) {
-    if let Some(m) = mtime {
-        let _ = filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(m, 0));
+    if let Some(modified) = mtime.and_then(dostime::system_time) {
+        let _ = std::fs::set_times(path, std::fs::FileTimes::new().set_modified(modified));
     }
 }
 

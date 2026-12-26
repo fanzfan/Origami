@@ -162,6 +162,66 @@ fn plain_tar_roundtrip() {
     roundtrip("tar", "tar", None);
 }
 
+/// 自写自读测不出“别的软件打不开”，这里用系统自带的 libarchive 读一遍。
+#[cfg(target_os = "macos")]
+#[test]
+fn system_libarchive_reads_our_archives() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("sub/empty")).unwrap();
+    fs::write(src.join("run.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(src.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(src.join("sub/a.txt"), "hello").unwrap();
+    fs::write(src.join("zero"), "").unwrap();
+    std::os::unix::fs::symlink("run.sh", src.join("link")).unwrap();
+    let sources = vec![src.to_string_lossy().to_string()];
+
+    for format in ["zip", "7z", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+        let dest = tmp.path().join(format!("out.{format}"));
+        create(&ctx(), &dest, &sources, &create_opts(format, None)).unwrap();
+        let out = tmp.path().join(format!("x-{format}"));
+        fs::create_dir(&out).unwrap();
+        let run = std::process::Command::new("/usr/bin/bsdtar")
+            .args(["-xf".as_ref(), dest.as_os_str(), "-C".as_ref(), out.as_os_str()])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{format}: {}", String::from_utf8_lossy(&run.stderr));
+        let root = out.join("src");
+        assert_eq!(fs::read_to_string(root.join("sub/a.txt")).unwrap(), "hello", "{format}");
+        assert!(root.join("sub/empty").is_dir(), "{format}");
+        assert_eq!(fs::read(root.join("zero")).unwrap(), b"", "{format}");
+        let mode = fs::metadata(root.join("run.sh")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{format}");
+    }
+}
+
+/// 链接和普通文件混在一起时，7z 条目的可选字段也要一致，否则资源管理器打不开。
+#[cfg(windows)]
+#[test]
+fn system_libarchive_reads_7z_with_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("empty")).unwrap();
+    fs::write(src.join("a.txt"), "hello").unwrap();
+    fs::write(src.join("zero"), "").unwrap();
+    // 没开开发者模式时不能创建链接。
+    if std::os::windows::fs::symlink_file("a.txt", src.join("link")).is_err() {
+        return;
+    }
+    let dest = tmp.path().join("out.7z");
+    let mut opts = create_opts("7z", None);
+    opts.method = "copy".into(); // 旧系统自带的 tar 可能不支持 LZMA
+    create(&ctx(), &dest, &[src.to_string_lossy().to_string()], &opts).unwrap();
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/tar.exe");
+    let run = std::process::Command::new(tar).arg("-tf").arg(&dest).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let names = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    for name in ["src/a.txt", "src/zero", "src/empty/", "src/link"] {
+        assert!(names.lines().any(|l| l == name), "{names}");
+    }
+}
+
 fn zip_thread_roundtrip(threads: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let sources = make_many_small_sources(tmp.path());
@@ -569,12 +629,14 @@ type DosDigits = (u16, u8, u8, u8, u8, u8);
 
 fn write_with_mtime(path: &Path, secs: i64) -> String {
     fs::write(path, format!("mtime {secs}")).unwrap();
-    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64);
+    fs::set_times(path, fs::FileTimes::new().set_modified(modified)).unwrap();
     path.to_string_lossy().to_string()
 }
 
 fn file_mtime(path: &Path) -> i64 {
-    filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap()).unix_seconds()
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
 fn listed_mtime(archive: &Path, password: Option<&str>, name: &str) -> i64 {
@@ -606,7 +668,7 @@ fn write_external_zip(dest: &Path, entries: &[(&str, DosDigits, Option<i32>)]) {
         if let Some(ut) = ut {
             let mut data = vec![1u8];
             data.extend(ut.to_le_bytes());
-            opts.add_extra_data(0x5455, data, false).unwrap();
+            opts.add_extra_field(0x5455, data, false).unwrap();
         }
         w.start_file(*name, opts).unwrap();
         w.write_all(name.as_bytes()).unwrap();
