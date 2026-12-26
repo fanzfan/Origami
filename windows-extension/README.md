@@ -4,7 +4,7 @@ Windows has two right-click menu paths, corresponding to two menu forms:
 
 | Form | Implementation | Status | Notes |
 | --- | --- | --- | --- |
-| **Classic menu** (Win11 "Show more options" / Shift+F10; direct top-level on Win10) | Registry `HKCU\Software\Classes` (`src-tauri/src/winmenu.rs`) | **Wired into the main app** | One-click install/remove via the app's "Context Menu Integration", no signed package needed |
+| **Classic menu** (Win11 "Show more options" / Shift+F10; direct top-level on Win10) | Registry `HKCU\Software\Classes` (`crates/gpui-app/src/platform/winmenu.rs`) | **Wired into the main app** | One-click install/remove via the app's "Context Menu Integration", no signed package needed |
 | **Win11 new top-level menu** | IExplorerCommand COM handler + MSIX sparse package in this directory | **Can be developed and registered, pending release signing** | Must be signed and the sparse package registered |
 
 The classic menu is already good enough for daily use; this directory is the implementation for going further into the Win11 "new top-level menu".
@@ -14,7 +14,7 @@ The classic menu is already good enough for daily use; this directory is the imp
 Win11's new right-click menu **only** accepts an `IExplorerCommand` handler provided by a
 packaged app (MSIX/sparse package), and the package must be signed with a certificate
 trusted by the machine. This is the same kind of platform restriction as macOS requiring
-Developer ID + notarization for a top-level Finder extension. An unpackaged Tauri app can
+Developer ID + notarization for a top-level Finder extension. An unpackaged app can
 only write to the classic registry menu.
 
 ## Directory contents
@@ -55,10 +55,9 @@ Uninstall: `Get-AppxPackage *Origami.ShellExtension* | Remove-AppxPackage`
 - `-AppDir` must not be a plain folder under `%LOCALAPPDATA%` (the `Programs` subfolder is
   fine): the package-identity COM surrogate can't see those paths, activation fails with
   `0x80070003`, and the menu silently doesn't appear. `build.ps1` refuses such an `-AppDir`.
-  Tauri's own per-user default is `%LOCALAPPDATA%\Origami`, so `src-tauri/windows/installer-hooks.nsh`
-  redirects the Tauri NSIS installer to `%LOCALAPPDATA%\Programs\Origami` and silently uninstalls an
-  older install found at the old location. The released GPUI installer
-  (`crates/gpui-app/windows/installer.nsi`) uses the same directory.
+  The installer (`crates/gpui-app/windows/installer.nsi`) therefore defaults to
+  `%LOCALAPPDATA%\Programs\Origami` and silently uninstalls an older install found in
+  `%LOCALAPPDATA%\Origami`.
 - Registration installs a signed `.msix` containing only the manifest and Assets; the DLL stays
   in `-AppDir` next to `Origami.exe`, which it launches. Loose
   `Add-AppxPackage -Register <manifest> -ExternalLocation` fails with `0x80073CF0`.

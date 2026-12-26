@@ -1,13 +1,14 @@
-# origami-gpui：GPUI 原生界面
+# origami-gpui：Origami 应用
 
-用 [GPUI](https://github.com/zed-industries/gpui)（GPUI 0.3，经由 gpui-kit 1.1 / gpui-component）重写的 Origami 界面，
-直接调用 `crates/core`（origami-core）引擎，不依赖 Tauri 和 WebView。从 0.3.0 起，Release 发布的就是这个版本。
+用 [GPUI](https://github.com/zed-industries/gpui)（GPUI 0.3，经由 gpui-kit 1.1 / gpui-component）编写的原生界面，
+直接调用 `crates/core`（origami-core）引擎。0.2.0 及更早的版本用的是 Tauri 界面，代码已删除，可在 git 历史里查看；
+源码注释里的“Tauri 版”指的就是它。
 
-这是独立的 Cargo 工作区（自带 `Cargo.lock` 和 `target/`），与 `src-tauri/` 的 Tauri 应用互不影响。
+这里是 Cargo 工作区的根，引擎也是它的成员，在本目录运行 `cargo test` 会一并测试引擎。
 
 ## 构建与运行
 
-需要较新的稳定版 Rust（GPUI 0.3 用到 1.97 之后才稳定的 API；1.96 编译不过，1.100.1 可以）。
+需要较新的稳定版 Rust（GPUI 0.3 用到较新的标准库 API；1.99.1 编译不过，1.100.1 可以）。
 
 ```sh
 cd crates/gpui-app
@@ -35,7 +36,7 @@ macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩
 | macOS | `macos/bundle.sh --universal --dmg` | `Origami_<版本>_universal.dmg` |
 | Windows | `pwsh -File windows/installer.ps1`（需要 NSIS 3） | `Origami_<版本>_x64-setup.exe` |
 
-- 版本号取自 `src-tauri/tauri.conf.json`，`Cargo.toml` 里的不用。
+- 版本号取自本目录 `Cargo.toml` 的 `version`；修改后运行一次 `cargo check` 更新 `Cargo.lock`。
 - 推送与版本号一致的 `v*` 标签后，`.github/workflows/release.yml` 构建并验证两个安装包，生成草稿 Release；
   手动触发或 PR 改到打包文件时只构建和验证。
 - 没有商业代码签名：macOS 是 ad-hoc 签名、未公证，首次打开要在“隐私与安全性”里放行；Windows 会有 SmartScreen 提示。
@@ -45,16 +46,14 @@ macOS 用 `macos/bundle.sh` 打包成 `Origami.app`（`--finder` 连同访达扩
 
 ## 功能
 
-功能范围与 Tauri 版一致：文件系统浏览、归档内目录浏览（搜索、排序、右键菜单）、增删条目、
+文件系统浏览、归档内目录浏览（搜索、排序、右键菜单）、增删条目、
 预览、属性、校验、完整的压缩 / 解压选项、`ask` 独立窗口、快捷任务小窗、文件名编码选择、
 系统凭据库里的已存密码、文件关联与右键菜单注册、设置页、中英文界面。
 
 ## 外观
 
-以 Tauri 版 `src/styles.css` 为准，尺寸、颜色、图标都从那里移植：
-
 - `src/theme.rs`：调色板，以及到组件库主题的映射；`src/style.rs`：按钮、卡片、对话框外框等共用外形；
-- `src/icons.rs`：图标（取自 Tauri 版 `src/icons.tsx`）；
+- `src/icons.rs`：界面图标；
 - `src/dialogs/modal.rs`：对话框外壳（标题带、可滚动正文、页脚），主窗口对话框与 `ask` 窗口共用；
 - `src/dialogs/extract/ui.rs`：输入框、下拉框、滑块、勾选行等表单控件。
 
@@ -66,15 +65,14 @@ GPUI 没有径向渐变和元素级的背景模糊，对话框标题带的光晕
 
 | 平台 | 选项 | 实现 |
 | --- | --- | --- |
-| Windows | 亚克力 | 透明窗口 + `src-tauri/src/winmat.rs` 的 accent 亚克力，不透明度可调 |
+| Windows | 亚克力 | 透明窗口 + `src/platform/winmat.rs` 的 accent 亚克力，不透明度可调 |
 | Windows 11 22H2+ | 云母 | GPUI 的 `MicaBackdrop`，明暗跟随应用的外观模式 |
 | macOS | 毛玻璃 | GPUI 的 `Blurred` + 75% 底色，全屏时不透明 |
 
-根视图的底色比 Tauri 版透（那边再铺了一层 88% 的底色，材质几乎看不出来），原因见
-`root_background_alpha` 的注释。组件库的窗口根节点会先铺一层不透明底色，`theme::apply_theme`
+根视图底色的取值见 `root_background_alpha` 的注释。组件库的窗口根节点会先铺一层不透明底色，`theme::apply_theme`
 把对应的 token 设成了透明；升级组件库后如果材质失效，先查这里。
 
-## 与 Tauri 版的差异
+## 已知限制
 
 - Windows 上不能把条目拖出到资源管理器：GPUI 0.3 的 Windows 后端没有实现文件拖出（macOS 已接入）。
 - 打开归档的系统对话框不能按扩展名过滤（GPUI 的 `PathPromptOptions` 没有这个选项）。

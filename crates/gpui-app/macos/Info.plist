@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>dev.vela.origami.deeplink</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>origami</string>
+      </array>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+    </dict>
+  </array>
+
+  <!--
+    压缩包按格式区分的访达图标。每种格式一个文档类型，CFBundleTypeIconFile 指向
+    Resources 根目录下的 {ext}.icns（由 bundle.sh 复制，
+    .icns 由 icons/make_filetype_icons.py 生成）。用扩展名匹配（CFBundleTypeExtensions）而非
+    UTI，避免 xz/zst 等无 Apple 标准 UTI 的格式无法绑定。
+  -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <!--
+      catch-all：声明可「查看」任意文件 / 文件夹，使其能被拖到 Dock 图标上（否则
+      macOS 只把已声明的归档类型投递给应用）。拖入后由 open_urls.rs 接收，按
+      「单个归档=打开，其它=压缩」处理。LSHandlerRank=Alternate 保证不会成为各类
+      文件的默认打开程序，只是出现在「打开方式」里并接受 Dock 拖放。
+    -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>任意文件或文件夹（拖入以压缩）</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.item</string>
+        <string>public.folder</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>ZIP 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>zip</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>zip</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>7-Zip 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>7z</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>7z</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>RAR 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>rar</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>rar</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>TAR 归档文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>tar</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>tar</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Gzip 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>gz</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>gz</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Gzip TAR 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>tgz</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>tgz</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Bzip2 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>bz2</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>bz2</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>XZ 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>xz</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>xz</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Zstandard 压缩文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeIconFile</key>
+      <string>zst</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>zst</string></array>
+    </dict>
+    <!-- 分卷首卷，用应用主图标 -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Split Archive Volume</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>001</string><string>r00</string><string>z01</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>

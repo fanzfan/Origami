@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # GPUI 0.3 需要较新的稳定版 Rust（用到 1.97 之后才稳定的标准库 API）。
+      # GPUI 0.3 需要较新的稳定版 Rust（1.99 编译不过）。
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: swatinem/rust-cache@v2

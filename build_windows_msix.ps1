@@ -6,20 +6,20 @@
 .DESCRIPTION
   开跑前会逐项检查构建所需环境，任一硬性条件不满足即终止并给出修复提示：
     - Windows 操作系统
-    - Node.js / npm
     - Rust(cargo) 且 host 为 *-pc-windows-msvc
     - VS C++ 生成工具(VC Tools，用 vswhere 探测)
     - Windows SDK 的 makeappx.exe / signtool.exe
-  另外软性检查 WebView2 运行时(仅运行需要)，-Register 时检查开发者模式。
+    - NSIS 3(-SkipAppBuild 时不需要)
+  另外 -Register 时检查开发者模式。
 
 .PARAMETER OutDir
-  产物输出目录。默认 src-tauri/target/release/bundle。
+  产物输出目录。默认 crates/gpui-app/target/release/bundle。
 
 .PARAMETER CertSubject
   签名用自签名证书的 Subject。默认与 AppxManifest 的 Publisher 一致。
 
 .PARAMETER SkipAppBuild
-  跳过 npm run tauri build（已构建过 Origami.exe 时用，省时间）。
+  跳过主程序和 NSIS 安装包的构建（已构建过时用，省时间）。
 
 .PARAMETER Register
   构建后顺带把稀疏包注册到系统（需开发者模式 + 管理员）。注册的 ExternalLocation
@@ -40,7 +40,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
-if (-not $OutDir) { $OutDir = Join-Path $repo "src-tauri/target/release/bundle" }
+if (-not $OutDir) { $OutDir = Join-Path $repo "crates/gpui-app/target/release/bundle" }
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "  [✓] $m" -ForegroundColor Green }
@@ -60,12 +60,6 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
 } else {
   Bad "非 Windows 系统，无法构建 MSIX"; $fail += "OS"
 }
-
-# Node / npm
-$node = Get-Command node -ErrorAction SilentlyContinue
-$npm  = Get-Command npm  -ErrorAction SilentlyContinue
-if ($node) { Ok "Node.js：$(& node --version)" } else { Bad "未找到 node，请安装 Node.js LTS"; $fail += "node" }
-if ($npm)  { Ok "npm：$(& npm --version)" }       else { Bad "未找到 npm"; $fail += "npm" }
 
 # Rust / cargo + msvc host
 $cargo = Get-Command cargo -ErrorAction SilentlyContinue
@@ -102,15 +96,12 @@ $signtool = Find-SdkTool "signtool.exe"
 if ($makeappx) { Ok "makeappx：$makeappx" } else { Bad "未找到 makeappx.exe，请安装 Windows SDK"; $fail += "makeappx" }
 if ($signtool) { Ok "signtool：$signtool" } else { Bad "未找到 signtool.exe，请安装 Windows SDK"; $fail += "signtool" }
 
-# WebView2 运行时（软性，仅运行需要）
-$wv2Keys = @(
-  "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-  "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
-  "HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-)
-$wv2 = $wv2Keys | ForEach-Object { (Get-ItemProperty $_ -Name pv -ErrorAction SilentlyContinue).pv } |
-  Where-Object { $_ } | Select-Object -First 1
-if ($wv2) { Ok "WebView2 运行时：$wv2" } else { Warn "未检出 WebView2 运行时（构建不需要，运行 Origami 需要）" }
+# NSIS（构建安装包用）
+if (-not $SkipAppBuild) {
+  $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+  if (-not $makensis) { $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe" }
+  if (Test-Path $makensis) { Ok "NSIS：$makensis" } else { Bad "未找到 NSIS 3，请安装：winget install NSIS.NSIS"; $fail += "nsis" }
+}
 
 # 开发者模式（仅 -Register 时需要）
 if ($Register) {
@@ -127,28 +118,21 @@ if ($fail.Count -gt 0) {
 Ok "环境检查全部通过"
 
 # ---------------------------------------------------------------------------
-# 2) 依赖 + 构建主程序
+# 2) 构建主程序
 # ---------------------------------------------------------------------------
 Push-Location $repo
 try {
-  if (-not (Test-Path "$repo/node_modules")) {
-    Write-Step "安装前端依赖(npm install)"
-    & npm install
-    if ($LASTEXITCODE -ne 0) { throw "npm install 失败。" }
-  }
-
   if ($SkipAppBuild) {
     Write-Step "跳过主程序构建(-SkipAppBuild)"
   } else {
-    Write-Step "构建主程序(npm run tauri build：Origami.exe + NSIS)"
-    & npm run tauri build
-    if ($LASTEXITCODE -ne 0) { throw "tauri build 失败。" }
+    Write-Step "构建主程序(Origami.exe + NSIS)"
+    & (Join-Path $repo "crates/gpui-app/windows/installer.ps1")
   }
 
-  $exe = Join-Path $repo "src-tauri/target/release/Origami.exe"
+  $exe = Join-Path $repo "crates/gpui-app/target/release/origami-gpui.exe"
   if (-not (Test-Path $exe)) { throw "未找到 $exe（先不要 -SkipAppBuild，或检查构建输出）。" }
   Ok "主程序：$exe"
-  $nsis = Get-ChildItem "$repo/src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
+  $nsis = Get-ChildItem "$repo/crates/gpui-app/target/release/bundle" -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
     Select-Object -First 1
   if ($nsis) { Ok "NSIS 安装包：$($nsis.FullName)" }
 

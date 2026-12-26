@@ -8,9 +8,9 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::*;
 use std::borrow::Cow;
 
-/// 品牌图标（256×256，复用 Tauri 版的应用图标）。用 `img(LOGO)` 显示。
+/// 品牌图标（256×256，即应用图标）。用 `img(LOGO)` 显示。
 pub const LOGO: &str = "brand/logo.png";
-const LOGO_BYTES: &[u8] = include_bytes!("../../../../src-tauri/icons/128x128@2x.png");
+const LOGO_BYTES: &[u8] = include_bytes!("../../icons/128x128@2x.png");
 
 pub struct AppAssets;
 

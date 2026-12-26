@@ -1,8 +1,9 @@
 ﻿; GPUI 版 Windows 安装包（NSIS 3，Unicode）。由同目录的 installer.ps1 调用。
 ;
-; 按用户安装，不需要管理员权限。安装目录、卸载项与 Tauri 版的安装包相同，可以直接覆盖
-; 升级；主程序仍叫 Origami.exe，右键菜单、文件关联和 windows-extension/ 都按这个名字找它。
-; 装在 %LOCALAPPDATA%\Programs 下的原因见 src-tauri/windows/installer-hooks.nsh。
+; 按用户安装，不需要管理员权限。安装目录、卸载项与 0.2.x（Tauri 版）的安装包相同，可以直接
+; 覆盖升级；主程序叫 Origami.exe，右键菜单、文件关联和 windows-extension/ 都按这个名字找它。
+; 装在 %LOCALAPPDATA%\Programs 下，是因为 Win11 新版右键菜单的 COM 代理进程看不到
+; %LOCALAPPDATA% 下的其他普通目录，装在那里菜单不会出现。
 ;
 ; 必需的定义：/DVERSION=<x.y.z> /DEXE=<origami-gpui.exe 路径> /DOUT=<输出路径>
 
@@ -14,8 +15,7 @@ SetCompressor /SOLID lzma
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
-!define ROOT "${__FILEDIR__}\..\..\.."
-!define ICONS "${ROOT}\src-tauri\icons"
+!define ICONS "${__FILEDIR__}\..\icons"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Origami"
 !define CLASSES "Software\Classes"
 
@@ -73,7 +73,7 @@ Var OldKind
 !macroend
 
 ; 只登记到“打开方式”，不抢默认程序；设为默认由应用内的“文件关联”处理。
-; ProgID 与 src-tauri/src/winassoc.rs 一致。
+; ProgID 与 src/platform/winassoc.rs 一致。
 !macro RegisterExt EXT NAME ICON
   WriteRegStr HKCU "${CLASSES}\Origami.${EXT}" "" "${NAME}"
   WriteRegStr HKCU "${CLASSES}\Origami.${EXT}\DefaultIcon" "" '"${ICON}",0'
@@ -94,7 +94,7 @@ Var OldKind
   ${EndIf}
 !macroend
 
-; 应用内安装的经典右键菜单，键名见 src-tauri/src/winmenu.rs。
+; 应用内安装的经典右键菜单，键名见 src/platform/winmenu.rs。
 !macro RemoveCompressMenu TARGET
   DeleteRegKey HKCU "${CLASSES}\${TARGET}\shell\Origami1Zip"
   DeleteRegKey HKCU "${CLASSES}\${TARGET}\shell\Origami2Sevenz"
