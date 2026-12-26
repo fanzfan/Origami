@@ -69,14 +69,14 @@ fi
 
 if [ "$FINDER" = 1 ]; then
   if [ "$HAS_ID" = 0 ]; then
-    echo "没有签名身份「$SIGN_ID」，先运行 scripts/setup_local_signing.sh" >&2
+    echo "没有签名身份「${SIGN_ID}」，先运行 scripts/setup_local_signing.sh" >&2
     exit 1
   fi
   # 该脚本会连同主应用一起签名。
   sh "$ROOT/finder-extension/build.sh" "$APP" "$SIGN_ID"
 else
   if [ "$HAS_ID" = 0 ]; then
-    echo "==> 没有签名身份「$SIGN_ID」，使用 ad-hoc 签名（每次重新编译后，钥匙串会重新询问授权）"
+    echo "==> 没有签名身份「${SIGN_ID}」，使用 ad-hoc 签名（每次重新编译后，钥匙串会重新询问授权）"
     SIGN_ID="-"
   fi
   codesign --force --sign "$SIGN_ID" "$APP"
